@@ -1,203 +1,277 @@
 name: Build qpdf
 
+# EXPERIMENT (branch windows-cfg-experiment): compare Windows toolchains for Control Flow Guard.
+# Not for merging. The final workflow restores the full matrix.
+
 permissions:
   contents: read
+  actions: read # download the baseline DLLs of earlier runs for the benchmark
 
 on:
   workflow_dispatch:
 
 env:
-  QPDF_BRANCH: "12.4.3"
+  QPDF_BRANCH: "12.4.3-windows-cfg"
+  ZLIB_VERSION: "1.4"
+  ZLIB_SHA256: "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584"
+  LLVM_MINGW_VERSION: "20261202"
+  LLVM_MINGW_SHA256_X86_64: "89853ceeae5863c9e69b13576d0da910b586aff5b250a3a4c2951cd71b497158"
+  LLVM_MINGW_SHA256_AARCH64: "cd0f47fbc4ce22b9b584fc57e0b9a0107fca4230c462c26302415834fa880d0a"
 
 jobs:
   main:
-    name: ${{ matrix.runtime.name }}
+    name: ${{ matrix.runtime.name }} ${{ matrix.toolchain }}
     runs-on: ${{ matrix.runtime.runs-on }}
-    container: ${{ matrix.runtime.container }}
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     strategy:
       fail-fast: false
       matrix:
+        toolchain: [clangcl, msvc, llvm-mingw]
         runtime:
         - name: win-x64
-          runs-on: windows-latest
+          runs-on: windows-2025-vs2026
+          vs-platform: x64
+          lib-arch: x64
+          mingw-triple: x86_64-w64-mingw32
+          builtins: x86_64
+          machine: x64
+          host-arch: x64
         - name: win-x86
-          runs-on: windows-latest
+          runs-on: windows-2025-vs2026
+          vs-platform: Win32
+          lib-arch: x86
+          mingw-triple: i686-w64-mingw32
+          builtins: i386
+          machine: x86
+          host-arch: x64
         - name: win-arm64
-          runs-on: windows-11-arm
-        - name: linux-x64
-          runs-on: ubuntu-latest
-          container: quay.io/pypa/manylinux_2_28_x86_64
-        - name: linux-arm64
-          runs-on: ubuntu-24.04-arm
-          container: quay.io/pypa/manylinux_2_28_aarch64
-        - name: linux-musl-x64
-          runs-on: ubuntu-latest
-          container: alpine:3.17
-        - name: osx-x64
-          runs-on: macos-26-intel
-        - name: osx-arm64
-          runs-on: macos-latest
+          runs-on: windows-11-vs2026-arm
+          vs-platform: ARM64
+          lib-arch: arm64
+          mingw-triple: aarch64-w64-mingw32
+          builtins: aarch64
+          machine: arm64
+          host-arch: arm64
+        include:
+        - toolchain: msvc-qspectre
+          runtime:
+            name: win-x64
+            runs-on: windows-2025-vs2026
+            vs-platform: x64
+            lib-arch: x64
+            mingw-triple: x86_64-w64-mingw32
+            builtins: x86_64
+            machine: x64
+            host-arch: x64
 
     env:
-      MACOSX_DEPLOYMENT_TARGET: "12.0"
-      QPDF_CXX_FLAGS: "-ffunction-sections -fdata-sections -fvisibility=hidden -fvisibility-inlines-hidden"
-      QPDF_HARDENING_FLAGS: "-fstack-protector-strong -D_FORTIFY_SOURCE=2"
+      RT: ${{ matrix.runtime.name }}
+      TOOLCHAIN: ${{ matrix.toolchain }}
+      VS_PLATFORM: ${{ matrix.runtime.vs-platform }}
+      LIB_ARCH: ${{ matrix.runtime.lib-arch }}
+      MINGW_TRIPLE: ${{ matrix.runtime.mingw-triple }}
+      BUILTINS_ARCH: ${{ matrix.runtime.builtins }}
+      MACHINE: ${{ matrix.runtime.machine }}
+      HOST_ARCH: ${{ matrix.runtime.host-arch }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
 
-      - name: Install Dependencies (Linux)
-        if: matrix.runtime.name == 'linux-x64' || matrix.runtime.name == 'linux-arm64'
+      - name: Download QPDF and zlib
         shell: bash
         run: |
-          # manylinux_2_28 ships gcc-toolset, cmake, git, wget, and make preinstalled.
-          # dnf is idempotent, so installing them again is a no-op safety net.
-          # libicu is added because the .NET runtime depends on it for globalization.
-          dnf install -y git wget make pkgconfig zlib-devel libicu
+          git clone --branch "$QPDF_BRANCH" --single-branch --depth 1 https://github.com/QuestPDF/QuestPDF.Native.Qpdf qpdf
+          git -C qpdf log --oneline -1
+
+          curl -sSfL -o zlib.tar.gz "https://github.com/madler/zlib/releases/download/v${ZLIB_VERSION}/zlib-${ZLIB_VERSION}.tar.gz"
+          echo "${ZLIB_SHA256}  zlib.tar.gz" | sha256sum -c -
+          tar -xzf zlib.tar.gz
 
 
-      - name: Install Dependencies (Linux MUSL)
-        if: matrix.runtime.name == 'linux-musl-x64'
-        run: |
-          apk update
-          apk upgrade
-          apk add bash wget curl git build-base cmake pkgconf g++ sudo icu-libs zlib zlib-dev
-          adduser $(whoami) wheel
-
-
-      - name: Download QPDF
+      - name: Inspect runner
         shell: bash
         run: |
-          git clone --branch "$QPDF_BRANCH" --single-branch https://github.com/QuestPDF/QuestPDF.Native.Qpdf qpdf
-          cd qpdf
-          mkdir build
+          echo "pkg-config: $(command -v pkg-config || echo none)"
+          echo "python: $(command -v python) $(python --version 2>&1)"
+          echo "cmake: $(cmake --version | head -1)"
+          echo "ninja: $(ninja --version 2>&1 || echo none)"
+          echo "gh: $(gh --version 2>&1 | head -1 || echo none)"
+          VS_PATH=$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -property installationPath | tr -d '\r')
+          echo "VS: $VS_PATH"
+          ls "$VS_PATH/VC/Tools/MSVC"
+          LLVM_BIN="$VS_PATH/VC/Tools/Llvm/${{ runner.arch == 'ARM64' && 'ARM64' || 'x64' }}/bin"
+          "$LLVM_BIN/clang-cl.exe" --version || true
+          ls "$LLVM_BIN" | tr '\n' ' ' || true
+          echo
+          echo "--- does clang-cl implement /Qspectre, or ignore it?"
+          echo 'int f(int* a, int i, int n) { return i < n ? a[i] : 0; }' > probe.c
+          "$LLVM_BIN/clang-cl.exe" /Qspectre /c probe.c -### 2>&1 | tail -3 || true
 
 
-      - name: Install MSYS2 (Windows x64)
-        if: matrix.runtime.name == 'win-x64'
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: UCRT64
-          update: true
-          install: >
-            mingw-w64-ucrt-x86_64-toolchain
-            mingw-w64-ucrt-x86_64-cmake
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-pkgconf
-            mingw-w64-ucrt-x86_64-zlib
-            make
-
-
-      - name: Install MSYS2 (Windows x86)
-        if: matrix.runtime.name == 'win-x86'
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: MINGW32
-          update: true
-          install: >
-            mingw-w64-i686-toolchain
-            mingw-w64-i686-cmake
-            mingw-w64-i686-gcc
-            mingw-w64-i686-pkgconf
-            mingw-w64-i686-zlib
-            make
-
-
-      - name: Install MSYS2 (Windows arm64)
-        if: matrix.runtime.name == 'win-arm64'
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: CLANGARM64
-          update: true
-          install: >
-            mingw-w64-clang-aarch64-toolchain
-            mingw-w64-clang-aarch64-cmake
-            mingw-w64-clang-aarch64-pkgconf
-            mingw-w64-clang-aarch64-zlib
-            make
-
-
-      - name: Build QPDF (Windows)
-        if: startsWith(matrix.runtime.name, 'win-')
-        shell: msys2 {0}
-        run: |
-          cd qpdf
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_STATIC_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DUSE_IMPLICIT_CRYPTO=OFF -DREQUIRE_CRYPTO_NATIVE=ON -DCMAKE_CXX_FLAGS="$QPDF_CXX_FLAGS" -DCMAKE_SHARED_LINKER_FLAGS="-static -Wl,--gc-sections -s"
-          cmake --build build --parallel --target libqpdf
-
-
-      - name: Build QPDF Linux (manylinux)
-        if: matrix.runtime.name == 'linux-x64' || matrix.runtime.name == 'linux-arm64'
+      - name: Build zlib and QPDF (Visual Studio)
+        if: matrix.toolchain != 'llvm-mingw'
         shell: bash
         run: |
-          # Activate the modern GCC toolset that ships with manylinux_2_28.
-          # The glob avoids hardcoding the gcc-toolset version (currently 14).
-          # Each `run:` block gets a fresh shell, so we re-source it here.
-          source /opt/rh/gcc-toolset-*/enable
-          cd qpdf
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_STATIC_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DUSE_IMPLICIT_CRYPTO=OFF -DREQUIRE_CRYPTO_NATIVE=ON -DCMAKE_CXX_FLAGS="$QPDF_CXX_FLAGS $QPDF_HARDENING_FLAGS" -DCMAKE_C_FLAGS="$QPDF_HARDENING_FLAGS" -DCMAKE_SHARED_LINKER_FLAGS="-Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,-z,relro,-z,now -s"
-          cmake --build build --parallel --target libqpdf
+          set -euo pipefail
+          ROOT=$(cygpath -m "$PWD")
+
+          GEN_ARGS=(-A "$VS_PLATFORM")
+          if [ "$TOOLCHAIN" = clangcl ]; then GEN_ARGS+=(-T ClangCL); fi
+
+          # *_FLAGS_INIT keeps CMake's defaults (/EHsc, /O2 ...) and adds these flags
+          C_FLAGS="/guard:cf /GS /Gy /Gw"
+          if [ "$TOOLCHAIN" = msvc-qspectre ]; then C_FLAGS+=" /Qspectre"; fi
+          LINK_FLAGS="/guard:cf /DEBUG /OPT:REF /OPT:ICF /PDBALTPATH:%_PDB% /MAP"
+          case "$RT" in
+            win-x86) LINK_FLAGS+=" /SAFESEH" ;;
+            win-x64) LINK_FLAGS+=" /CETCOMPAT" ;;
+          esac
+
+          COMMON_ARGS=(
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+            -DCMAKE_POLICY_DEFAULT_CMP0141=NEW
+            -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
+          )
+
+          cmake -S "zlib-$ZLIB_VERSION" -B zlib-build "${GEN_ARGS[@]}" "${COMMON_ARGS[@]}" \
+            -DCMAKE_C_FLAGS_INIT="$C_FLAGS" \
+            -DZLIB_BUILD_SHARED=OFF -DZLIB_BUILD_TESTING=OFF -DZLIB_BUILD_MINIZIP=OFF \
+            -DCMAKE_INSTALL_PREFIX="$ROOT/zlib-install"
+          cmake --build zlib-build --config Release --parallel
+          cmake --install zlib-build --config Release
+          ZLIB_LIB=$(ls zlib-install/lib/*.lib)
+
+          # pkg-config is disabled, so that qpdf uses the zlib built above and never one found on the runner
+          cmake -S qpdf -B qpdf/build "${GEN_ARGS[@]}" "${COMMON_ARGS[@]}" \
+            -DCMAKE_C_FLAGS_INIT="$C_FLAGS" -DCMAKE_CXX_FLAGS_INIT="$C_FLAGS" \
+            -DCMAKE_SHARED_LINKER_FLAGS_INIT="$LINK_FLAGS" \
+            -DBUILD_STATIC_LIBS=OFF -DUSE_IMPLICIT_CRYPTO=OFF -DREQUIRE_CRYPTO_NATIVE=ON \
+            -DPKG_CONFIG_EXECUTABLE=OFF -DZLIB_H_PATH="$ROOT/zlib-install/include" -DZLIB_LIB_PATH="$ROOT/$ZLIB_LIB"
+          cmake --build qpdf/build --config Release --parallel --target libqpdf -- -v:n > qpdf-build.log || { tail -200 qpdf-build.log; exit 1; }
+          grep -E 'warning|error' qpdf-build.log | grep -v -E '^\s*[0-9]+ (Warning|Error)' | sort | uniq -c | sort -rn | head -20 || true
+          echo "--- compiler and linker commands"
+          grep -m1 -i -E '(clang-cl|cl)\.exe ' qpdf-build.log | cut -c1-600 || true
+          grep -m1 -i -E '(lld-link|link)\.exe ' qpdf-build.log | cut -c1-900 || true
+          grep -E '^(ZLIB_H_PATH|ZLIB_LIB_PATH|PKG_CONFIG_EXECUTABLE|pc_zlib_FOUND):' qpdf/build/CMakeCache.txt || true
+
+          mkdir -p output/runtimes/$RT/native symbols
+          cp qpdf/build/libqpdf/Release/questpdf_qpdf.dll output/runtimes/$RT/native/
+          find qpdf/build -name 'questpdf_qpdf.pdb' -exec cp {} symbols/ \;
+          find qpdf/build -name 'questpdf_qpdf.map' -exec cp {} symbols/ \;
+          ls -l symbols
+
+          VS_PATH=$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -property installationPath | tr -d '\r')
+          VC_LIB=$(ls -d "$VS_PATH"/VC/Tools/MSVC/*/lib/$LIB_ARCH | sort | tail -1)
+          UCRT_LIB=$(ls -d "/c/Program Files (x86)/Windows Kits/10/Lib"/*/ucrt/$LIB_ARCH | sort | tail -1)
+          echo "QPDF_OBJECTS=qpdf/build/libqpdf/libqpdf_object.dir/Release" >> $GITHUB_ENV
+          echo "ZLIB_LIB=$ZLIB_LIB" >> $GITHUB_ENV
+          echo "RUNTIME_LIBS=$VC_LIB/libcmt.lib|$VC_LIB/libcpmt.lib|$VC_LIB/libvcruntime.lib|$UCRT_LIB/libucrt.lib" >> $GITHUB_ENV
+
+          echo "--- dumpbin"
+          DUMPBIN=$(ls "$VS_PATH"/VC/Tools/MSVC/*/bin/Host$HOST_ARCH/$HOST_ARCH/dumpbin.exe | sort | tail -1)
+          "$DUMPBIN" /nologo /headers /loadconfig /dependents output/runtimes/$RT/native/questpdf_qpdf.dll \
+            | grep -i -E 'machine \(|subsystem version|operating system version|dll characteristics|high entropy|dynamic base|nx compat|control flow|guard cf function count|guard flags|cet compat|safe exception handler table|security cookie|\.dll$' | head -40
 
 
-      - name: Build QPDF Linux (musl)
-        if: matrix.runtime.name == 'linux-musl-x64'
+      - name: Build zlib and QPDF (llvm-mingw)
+        if: matrix.toolchain == 'llvm-mingw'
         shell: bash
         run: |
-          cd qpdf
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_STATIC_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DUSE_IMPLICIT_CRYPTO=OFF -DREQUIRE_CRYPTO_NATIVE=ON -DCMAKE_INCLUDE_PATH=/usr/local/include -DCMAKE_LIBRARY_PATH=/usr/local/lib64 -DCMAKE_CXX_FLAGS="$QPDF_CXX_FLAGS $QPDF_HARDENING_FLAGS" -DCMAKE_C_FLAGS="$QPDF_HARDENING_FLAGS" -DCMAKE_SHARED_LINKER_FLAGS="-Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,-z,relro,-z,now -s"
-          cmake --build build --parallel --target libqpdf
+          set -euo pipefail
+          ROOT=$(cygpath -m "$PWD")
+
+          if [ "$HOST_ARCH" = arm64 ]; then HOST=aarch64; SHA=$LLVM_MINGW_SHA256_AARCH64; else HOST=x86_64; SHA=$LLVM_MINGW_SHA256_X86_64; fi
+          NAME="llvm-mingw-${LLVM_MINGW_VERSION}-ucrt-${HOST}"
+          curl -sSfL -o llvm-mingw.zip "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_VERSION}/${NAME}.zip"
+          echo "${SHA}  llvm-mingw.zip" | sha256sum -c -
+          /c/Windows/System32/tar.exe -xf llvm-mingw.zip
+          export PATH="$PWD/$NAME/bin:$PATH"
+          "$MINGW_TRIPLE-clang" --version | head -1
+
+          C_FLAGS="-mguard=cf -fstack-protector-strong -ffunction-sections -fdata-sections -g -gcodeview"
+          CXX_FLAGS="$C_FLAGS -fvisibility=hidden -fvisibility-inlines-hidden"
+          LINK_FLAGS="-mguard=cf -static -Wl,--gc-sections -Wl,--pdb= -Wl,-Map=$ROOT/questpdf_qpdf.map"
+          if [ "$RT" = win-x64 ]; then LINK_FLAGS+=" -Wl,-Xlink=-cetcompat"; fi
+
+          cmake -G Ninja -S "zlib-$ZLIB_VERSION" -B zlib-build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER="$MINGW_TRIPLE-clang" -DCMAKE_C_FLAGS_INIT="$C_FLAGS" \
+            -DZLIB_BUILD_SHARED=OFF -DZLIB_BUILD_TESTING=OFF -DZLIB_BUILD_MINIZIP=OFF \
+            -DCMAKE_INSTALL_PREFIX="$ROOT/zlib-install"
+          cmake --build zlib-build --parallel
+          cmake --install zlib-build
+          ZLIB_LIB=$(ls zlib-install/lib/*.a)
+
+          cmake -G Ninja -S qpdf -B qpdf/build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER="$MINGW_TRIPLE-clang" -DCMAKE_CXX_COMPILER="$MINGW_TRIPLE-clang++" \
+            -DCMAKE_C_FLAGS_INIT="$C_FLAGS" -DCMAKE_CXX_FLAGS_INIT="$CXX_FLAGS" \
+            -DCMAKE_SHARED_LINKER_FLAGS_INIT="$LINK_FLAGS" \
+            -DBUILD_STATIC_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DUSE_IMPLICIT_CRYPTO=OFF -DREQUIRE_CRYPTO_NATIVE=ON \
+            -DPKG_CONFIG_EXECUTABLE=OFF -DZLIB_H_PATH="$ROOT/zlib-install/include" -DZLIB_LIB_PATH="$ROOT/$ZLIB_LIB"
+          cmake --build qpdf/build --parallel --target libqpdf > qpdf-build.log || { tail -200 qpdf-build.log; exit 1; }
+          grep -E 'warning' qpdf-build.log | sort | uniq -c | sort -rn | head -20 || true
+          grep -E '^(ZLIB_H_PATH|ZLIB_LIB_PATH|PKG_CONFIG_EXECUTABLE|pc_zlib_FOUND):' qpdf/build/CMakeCache.txt || true
+
+          mkdir -p output/runtimes/$RT/native symbols
+          cp qpdf/build/libqpdf/questpdf_qpdf.dll output/runtimes/$RT/native/
+          find qpdf/build -name 'questpdf_qpdf.pdb' -exec cp {} symbols/ \;
+          cp questpdf_qpdf.map symbols/
+          ls -l symbols
+
+          L="$ROOT/$NAME"
+          echo "QPDF_OBJECTS=qpdf/build/libqpdf/CMakeFiles/libqpdf_object.dir" >> $GITHUB_ENV
+          echo "ZLIB_LIB=$ZLIB_LIB" >> $GITHUB_ENV
+          echo "RUNTIME_LIBS=$L/$MINGW_TRIPLE/lib/libc++.a|$L/$MINGW_TRIPLE/lib/libunwind.a|$L/$MINGW_TRIPLE/lib/libmingw32.a|$L/$MINGW_TRIPLE/lib/libmingwex.a|$(ls "$L"/lib/clang/*/lib/windows/libclang_rt.builtins-$BUILTINS_ARCH.a)" >> $GITHUB_ENV
+
+          echo "--- llvm-readobj"
+          llvm-readobj --file-headers --coff-load-config --coff-imports output/runtimes/$RT/native/questpdf_qpdf.dll \
+            | grep -i -E 'Machine:|IMAGE_DLL_CHARACTERISTICS|GuardFlags|CF_|GuardCFFunctionCount|SEHandlerCount|SecurityCookie|Name: .*\.dll|SubsystemVersion|OperatingSystemVersion' | head -40
 
 
-      - name: Build QPDF OSX
-        if: startsWith(matrix.runtime.name, 'osx-')
+      - name: Verify Windows hardening
         shell: bash
         run: |
-          cd qpdf
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_STATIC_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DUSE_IMPLICIT_CRYPTO=OFF -DREQUIRE_CRYPTO_NATIVE=ON -DCMAKE_CXX_FLAGS="$QPDF_CXX_FLAGS $QPDF_HARDENING_FLAGS" -DCMAKE_C_FLAGS="$QPDF_HARDENING_FLAGS" -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-dead_strip"
-          cmake --build build --parallel --target libqpdf
+          DLL=output/runtimes/$RT/native/questpdf_qpdf.dll
+          ls -l $DLL
 
+          ARGS=(--machine "$MACHINE" --require-exports managed/NativeQpdf/QpdfAPI.cs)
+          if [ "$TOOLCHAIN" = llvm-mingw ]; then
+            ARGS+=(--allowed-imports 'kernel32.dll,advapi32.dll,api-ms-win-crt-*-l1-1-0.dll')
+          else
+            ARGS+=(--allowed-imports 'kernel32.dll,advapi32.dll' --gs-cookie)
+            if [ "$RT" = win-x86 ]; then ARGS+=(--safeseh); fi
+          fi
+          if [ "$RT" = win-x64 ]; then ARGS+=(--cetcompat); fi
+          python .github/scripts/check-windows-dll.py "$DLL" "${ARGS[@]}" || VERIFY_RESULT=$?
 
-      - name: Create output folder
-        shell: bash
-        run: mkdir -p output/runtimes/${{ matrix.runtime.name }}/native
+          echo "--- objects compiled by this build (qpdf, zlib)"
+          python .github/scripts/check-cfg-objects.py --require-all --list $QPDF_OBJECTS/*.obj $ZLIB_LIB || VERIFY_RESULT=$?
+          echo "--- prebuilt runtime libraries (report only)"
+          IFS='|' read -ra LIBS <<< "$RUNTIME_LIBS"
+          python .github/scripts/check-cfg-objects.py "${LIBS[@]}" || true
 
-
-      - name: Copy build artifact (Windows)
-        if: startsWith(matrix.runtime.name, 'win-')
-        shell: bash
-        run: cp qpdf/build/libqpdf/questpdf_qpdf.dll output/runtimes/${{ matrix.runtime.name }}/native/
-
-
-      - name: Copy build artifact (Linux)
-        if: startsWith(matrix.runtime.name, 'linux-')
-        shell: bash
-        run: cp qpdf/build/libqpdf/libquestpdf_qpdf.so output/runtimes/${{ matrix.runtime.name }}/native/
-
-
-      - name: Copy build artifact (OSX)
-        if: startsWith(matrix.runtime.name, 'osx-')
-        shell: bash
-        run: cp qpdf/build/libqpdf/libquestpdf_qpdf.dylib output/runtimes/${{ matrix.runtime.name }}/native/
-
-
-      - name: Strip symbols (OSX)
-        if: startsWith(matrix.runtime.name, 'osx-')
-        shell: bash
-        run: strip -x output/runtimes/${{ matrix.runtime.name }}/native/libquestpdf_qpdf.dylib
+          exit ${VERIFY_RESULT:-0}
 
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !cancelled() }}
         with:
-          name: questpdf-native-libraries-${{ matrix.runtime.name }}
+          name: questpdf-native-libraries-${{ matrix.runtime.name }}-${{ matrix.toolchain }}
           path: output
 
 
+      - name: Upload symbols
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !cancelled() }}
+        with:
+          name: questpdf-symbols-${{ matrix.runtime.name }}-${{ matrix.toolchain }}
+          path: symbols
+
+
       - name: Setup .NET 10.0 SDK (Windows)
-        if: startsWith(matrix.runtime.name, 'win-')
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $arch = "${{ matrix.runtime.name }}".Replace("win-", "")
@@ -212,58 +286,110 @@ jobs:
           Add-Content -Path $env:GITHUB_ENV -Value "DOTNET_ROOT=$installDir"
 
 
-      - name: Setup .NET 10.0 SDK (Unix)
-        if: startsWith(matrix.runtime.name, 'win-') == false
-        shell: bash
-        run: |
-          curl -sSL https://dot.net/v1/dotnet-install.sh -o /tmp/dotnet-install.sh
-          INSTALL_DIR="$HOME/.dotnet"
-          bash /tmp/dotnet-install.sh --channel 10.0 --install-dir "$INSTALL_DIR"
-          echo "$INSTALL_DIR" >> $GITHUB_PATH
-          echo "DOTNET_ROOT=$INSTALL_DIR" >> $GITHUB_ENV
-
-
       - name: Test build artifacts
+        if: ${{ !cancelled() }}
+        continue-on-error: true
         shell: bash
         run: |
           TEST_EXECUTION_PATH='managed/NativeQpdf.Tests/bin/Debug/net10.0/${{ matrix.runtime.name }}'
           mkdir -p "$TEST_EXECUTION_PATH"
           cp -R output/runtimes/${{ matrix.runtime.name }}/native/* "$TEST_EXECUTION_PATH"
 
-          dotnet test managed --framework net10.0 --runtime ${{ matrix.runtime.name }} || TEST_RESULT=$?
+          START=$(date +%s)
+          dotnet test managed --framework net10.0 --runtime ${{ matrix.runtime.name }} --logger "console;verbosity=detailed" || TEST_RESULT=$?
+          echo "test step took $(( $(date +%s) - START )) s"
+
+          echo "--- test host"
+          python .github/scripts/check-windows-dll.py "$TEST_EXECUTION_PATH/testhost.exe" --machine "$MACHINE" --allowed-imports '*' || true
 
           mkdir -p testOutput/${{ matrix.runtime.name }}
           cp -R "$TEST_EXECUTION_PATH/Output/." testOutput/${{ matrix.runtime.name }}
+          md5sum testOutput/${{ matrix.runtime.name }}/in_memory_comparison_*.pdf
 
           exit ${TEST_RESULT:-0}
 
 
+      - name: Benchmark old and new DLL
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TEST_EXECUTION_PATH='managed/NativeQpdf.Tests/bin/Debug/net10.0/${{ matrix.runtime.name }}'
+          if [ "$RT" = win-x86 ]; then
+            gh run download 36709082328 -R ${{ github.repository }} -n questpdf-native-libraries -D baseline
+          else
+            gh run download 48963250252 -R ${{ github.repository }} -n questpdf-native-libraries-$RT -D baseline
+          fi
+          cp baseline/runtimes/$RT/native/questpdf_qpdf.dll old.dll
+          cp output/runtimes/$RT/native/questpdf_qpdf.dll new.dll
+
+          export QPDF_BENCHMARK=1
+          for round in 1 2; do
+            for version in new old; do
+              cp $version.dll "$TEST_EXECUTION_PATH/questpdf_qpdf.dll"
+              QPDF_BENCHMARK_LABEL="$version-r$round" dotnet test managed --no-build --framework net10.0 --runtime $RT \
+                --filter "FullyQualifiedName~NativeQpdf.Benchmarks" --logger "console;verbosity=detailed" | grep '\[benchmark\]'
+            done
+          done
+          cp new.dll "$TEST_EXECUTION_PATH/questpdf_qpdf.dll"
+
+
       - name: Upload test results
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: ${{ !cancelled() }}
         with:
-          name: questpdf-test-results-${{ matrix.runtime.name }}
+          name: questpdf-test-results-${{ matrix.runtime.name }}-${{ matrix.toolchain }}
           path: testOutput
 
 
-  merge:
-    runs-on: ubuntu-latest
+  binskim:
+    name: BinSkim
+    runs-on: windows-2025-vs2026
     needs: main
     if: ${{ !cancelled() }}
+    env:
+      BINSKIM_VERSION: "4.4.9.15"
+      BINSKIM_SHA256: "6bad489d5878486559556a8dbea39cb5099a4421ce7bfe5e7771337de59f5991"
     steps:
-      - name: Merge native libraries
-        if: ${{ needs.main.result == 'success' }}
-        uses: actions/upload-artifact/merge@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+
+      - name: Download DLLs and symbols
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: questpdf-native-libraries
-          pattern: questpdf-native-libraries-*
-          delete-merged: true
+          path: artifacts
 
 
-      - name: Merge test results
+      - name: Run BinSkim
+        shell: bash
+        run: |
+          curl -sSfL -o binskim.nupkg "https://api.nuget.org/v3-flatcontainer/microsoft.codeanalysis.binskim/${BINSKIM_VERSION}/microsoft.codeanalysis.binskim.${BINSKIM_VERSION}.nupkg"
+          echo "${BINSKIM_SHA256}  binskim.nupkg" | sha256sum -c -
+          mkdir binskim
+          /c/Windows/System32/tar.exe -xf binskim.nupkg -C binskim
+          BINSKIM=binskim/tools/win-x64/BinSkim.exe
+          "$BINSKIM" --version || true
+
+          mkdir -p sarif
+          for dir in artifacts/questpdf-native-libraries-*; do
+            variant=${dir#artifacts/questpdf-native-libraries-}
+            target=binskim-input/$variant
+            mkdir -p $target
+            cp $dir/runtimes/*/native/questpdf_qpdf.dll $target/
+            cp artifacts/questpdf-symbols-$variant/questpdf_qpdf.pdb $target/ || true
+            echo "=================== $variant"
+            "$BINSKIM" analyze "$target/questpdf_qpdf.dll" --output "sarif/$variant.sarif" \
+              --sympath "$(cygpath -w "$PWD/$target")" --level Error Warning Note --kind Fail Pass NotApplicable > "sarif/$variant.log" 2>&1 || true
+            tail -5 "sarif/$variant.log"
+            python .github/scripts/summarize-sarif.py "sarif/$variant.sarif" | grep -v -E '^\s+(note|none)\s+pass ' || true
+          done
+
+
+      - name: Upload SARIF
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact/merge@v4
         with:
-          name: questpdf-test-results
-          pattern: questpdf-test-results-*
-          delete-merged: true
+          name: binskim-sarif
+          path: sarif
