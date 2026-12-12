@@ -52,6 +52,19 @@ public class InMemoryJobTests
     }
 
     [Test]
+    public void BrokenInputBuffer()
+    {
+        var document = "This is not a PDF document."u8.ToArray();
+
+        var exception = Assert.Throws<Exception>(() =>
+        {
+            JobRunner.ExecuteInMemory(CreateDocumentJob(), CreateDocumentBuffers(document));
+        });
+
+        Assert.That(exception.Message, Does.Contain(DocumentBufferName));
+    }
+
+    [Test]
     public void UnregisteredInputBuffer()
     {
         var job = CreateDocumentJob();
