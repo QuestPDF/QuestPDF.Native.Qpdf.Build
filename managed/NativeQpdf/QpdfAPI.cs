@@ -142,6 +142,56 @@ static class QpdfAPI
         Exception CreateJobException() => new Exception($"QuestPDF could not perform document operation:\n\n{error}");
     }
 
+    /// <summary>
+    /// Counts the pages of an input file, given as a path or as its content, without changing it.
+    /// Returns null when the file cannot be read.
+    /// </summary>
+    public static int? TryGetPageCount(string? filePath, byte[]? fileContent, string? password = null)
+    {
+        var documentHandle = API.qpdf_init();
+        var contentHandle = default(GCHandle);
+
+        try
+        {
+            // the caller handles the problems, so this read must not print them on its own
+            API.qpdf_set_suppress_warnings(documentHandle, 1);
+
+            int readResult;
+
+            if (fileContent != null)
+            {
+                contentHandle = GCHandle.Alloc(fileContent, GCHandleType.Pinned);
+                readResult = API.qpdf_read_memory(documentHandle, "page count", contentHandle.AddrOfPinnedObject(), (ulong)fileContent.Length, password);
+            }
+            else
+            {
+                readResult = API.qpdf_read(documentHandle, filePath, password);
+            }
+
+            // warnings alone mean that qpdf has recovered from a damaged file
+            if ((readResult & ReadResultErrors) != 0)
+                return null;
+
+            var pageCount = API.qpdf_get_num_pages(documentHandle);
+            return pageCount >= 0 ? pageCount : null;
+        }
+        finally
+        {
+            // qpdf prints an error that was not retrieved when cleaning up, and retrieving it clears it
+            if (API.qpdf_has_error(documentHandle) != 0)
+                API.qpdf_get_error(documentHandle);
+
+            API.qpdf_cleanup(ref documentHandle);
+
+            // qpdf may read the content until the clean-up above, so unpin it only now
+            if (contentHandle.IsAllocated)
+                contentHandle.Free();
+        }
+    }
+
+    // a bit flag of the QPDF_ERROR_CODE result, which can be combined with the warnings flag
+    private const int ReadResultErrors = 2;
+
     private static string? ReadBufferAsStringAndFree(IntPtr buffer, UIntPtr length)
     {
         if (buffer == IntPtr.Zero)
@@ -233,9 +283,6 @@ static class QpdfAPI
 
         [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int questpdf_get_compatibility_version();
-        
-        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
-        public static extern int questpdf_check_compatibility_by_calculating_sum(int x, int y);
     
         /* JOBS */
         
@@ -254,8 +301,31 @@ static class QpdfAPI
         [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int qpdfjob_write_qpdf(IntPtr jobHandle, IntPtr documentHandle);
 
+        /* DOCUMENTS */
+
+        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern IntPtr qpdf_init();
+
+        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int qpdf_has_error(IntPtr documentHandle);
+
+        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern IntPtr qpdf_get_error(IntPtr documentHandle);
+
+        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void qpdf_set_suppress_warnings(IntPtr documentHandle, int value);
+
+        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int qpdf_read(IntPtr documentHandle, [MarshalAs(UnmanagedType.LPUTF8Str)] string? fileName, [MarshalAs(UnmanagedType.LPUTF8Str)] string? password);
+
+        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int qpdf_read_memory(IntPtr documentHandle, [MarshalAs(UnmanagedType.LPUTF8Str)] string description, IntPtr buffer, ulong size, [MarshalAs(UnmanagedType.LPUTF8Str)] string? password);
+
+        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int qpdf_get_num_pages(IntPtr documentHandle);
+
         /* CUSTOM */
-        
+
         [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
         public static extern void qpdf_cleanup(ref IntPtr documentHandle);
 
