@@ -1,11 +1,12 @@
 using System.Runtime.InteropServices;
+using NativeQpdf.Tests.Helpers;
 using NUnit.Framework;
 
 namespace NativeQpdf.Tests;
 
 // Reports whether Windows enforces Control Flow Guard and hardware-enforced shadow stacks (CET)
 // in the test process. The other tests exercise the native library under these mitigations only
-// when they are on, so the CI log has to show it.
+// when they are on, so the report goes to the test log and to Output/process_mitigations.txt.
 //
 // When QPDF_EXPECT_SHADOW_STACK=1 and the machine supports CET, the test fails unless shadow stacks
 // are on. CI sets it after turning shadow stacks on for the test host, so that the error-path tests
@@ -25,13 +26,19 @@ public class ProcessMitigationTests
         var cfg = GetPolicyFlags(process, ProcessControlFlowGuardPolicy);
         var shadowStack = GetPolicyFlags(process, ProcessUserShadowStackPolicy);
 
-        TestContext.Progress.WriteLine(
-            $"[mitigations] process: {Environment.ProcessPath} ({RuntimeInformation.ProcessArchitecture})");
-        TestContext.Progress.WriteLine(
-            $"[mitigations] Control Flow Guard: enabled={(cfg & 1) != 0}, strict={(cfg & 4) != 0} (flags {cfg:x})");
-        TestContext.Progress.WriteLine(
+        var report = new[]
+        {
+            $"[mitigations] process: {Environment.ProcessPath} ({RuntimeInformation.ProcessArchitecture})",
+            $"[mitigations] Control Flow Guard: enabled={(cfg & 1) != 0}, strict={(cfg & 4) != 0} (flags {cfg:x})",
             $"[mitigations] CET user shadow stack: available={IsCetAvailable()}, enabled={(shadowStack & 1) != 0}, " +
-            $"strict={(shadowStack & 0x10) != 0}, block-non-CET-binaries={(shadowStack & 0x20) != 0} (flags {shadowStack:x})");
+            $"strict={(shadowStack & 0x10) != 0}, block-non-CET-binaries={(shadowStack & 0x20) != 0} (flags {shadowStack:x})"
+        };
+
+        foreach (var line in report)
+            TestContext.Progress.WriteLine(line);
+
+        Directory.CreateDirectory(TestFiles.OutputPath);
+        File.WriteAllLines(Path.Combine(TestFiles.OutputPath, "process_mitigations.txt"), report);
 
         if (Environment.GetEnvironmentVariable("QPDF_EXPECT_SHADOW_STACK") == "1" && IsCetAvailable() == bool.TrueString)
             Assert.That(shadowStack & 1, Is.EqualTo(1), "CET shadow stacks are available but not enabled in the test process");
