@@ -8,6 +8,15 @@ on:
 
 env:
   QPDF_BRANCH: "12.4.3"
+  # Windows: toolchain, zlib and BinSkim, pinned by version and SHA-256
+  LLVM_MINGW_VERSION: "20261202"
+  LLVM_MINGW_SHA256_UCRT_X86_64: "89853ceeae5863c9e69b13576d0da910b586aff5b250a3a4c2951cd71b497158"
+  LLVM_MINGW_SHA256_UCRT_AARCH64: "cd0f47fbc4ce22b9b584fc57e0b9a0107fca4230c462c26302415834fa880d0a"
+  LLVM_MINGW_SHA256_MSVCRT_X86_64: "219905f2c98865da365239f7948b68bc5d2be7967d0ec5305f0add97a874a096"
+  ZLIB_VERSION: "1.4"
+  ZLIB_SHA256: "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584"
+  BINSKIM_VERSION: "4.4.9.15"
+  BINSKIM_SHA256: "6bad489d5878486559556a8dbea39cb5099a4421ce7bfe5e7771337de59f5991"
 
 jobs:
   main:
@@ -20,12 +29,32 @@ jobs:
       fail-fast: false
       matrix:
         runtime:
+        # llvm-mingw: the toolchain package (C runtime and host). x86 keeps msvcrt.dll, as before.
+        # link-flags and check-flags: the per-architecture hardening flags and the matching checks.
         - name: win-x64
           runs-on: windows-latest
+          llvm-mingw: ucrt-x86_64
+          target: x86_64-w64-mingw32
+          machine: x64
+          allowed-imports: kernel32.dll,advapi32.dll,api-ms-win-crt-*-l1-1-0.dll
+          link-flags: -Wl,-Xlink=-cetcompat
+          check-flags: --cetcompat
         - name: win-x86
           runs-on: windows-latest
+          llvm-mingw: msvcrt-x86_64
+          target: i686-w64-mingw32
+          machine: x86
+          allowed-imports: kernel32.dll,advapi32.dll,msvcrt.dll
+          link-flags: -Wl,--no-seh
+          check-flags: --safeseh
         - name: win-arm64
           runs-on: windows-11-arm
+          llvm-mingw: ucrt-aarch64
+          target: aarch64-w64-mingw32
+          machine: arm64
+          allowed-imports: kernel32.dll,advapi32.dll,api-ms-win-crt-*-l1-1-0.dll
+          link-flags: ""
+          check-flags: ""
         - name: linux-x64
           runs-on: ubuntu-latest
           container: quay.io/pypa/manylinux_2_28_x86_64
@@ -46,7 +75,7 @@ jobs:
       QPDF_HARDENING_FLAGS: "-fstack-protector-strong -D_FORTIFY_SOURCE=2"
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
 
       - name: Install Dependencies (Linux)
@@ -76,57 +105,54 @@ jobs:
           mkdir build
 
 
-      - name: Install MSYS2 (Windows x64)
-        if: matrix.runtime.name == 'win-x64'
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: UCRT64
-          update: true
-          install: >
-            mingw-w64-ucrt-x86_64-toolchain
-            mingw-w64-ucrt-x86_64-cmake
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-pkgconf
-            mingw-w64-ucrt-x86_64-zlib
-            make
-
-
-      - name: Install MSYS2 (Windows x86)
-        if: matrix.runtime.name == 'win-x86'
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: MINGW32
-          update: true
-          install: >
-            mingw-w64-i686-toolchain
-            mingw-w64-i686-cmake
-            mingw-w64-i686-gcc
-            mingw-w64-i686-pkgconf
-            mingw-w64-i686-zlib
-            make
-
-
-      - name: Install MSYS2 (Windows arm64)
-        if: matrix.runtime.name == 'win-arm64'
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: CLANGARM64
-          update: true
-          install: >
-            mingw-w64-clang-aarch64-toolchain
-            mingw-w64-clang-aarch64-cmake
-            mingw-w64-clang-aarch64-pkgconf
-            mingw-w64-clang-aarch64-zlib
-            make
-
-
       - name: Build QPDF (Windows)
         if: startsWith(matrix.runtime.name, 'win-')
-        shell: msys2 {0}
+        shell: bash
+        env:
+          LLVM_MINGW: ${{ matrix.runtime.llvm-mingw }}
+          TARGET: ${{ matrix.runtime.target }}
+          ARCH_LINK_FLAGS: ${{ matrix.runtime.link-flags }}
         run: |
+          set -euo pipefail
+          ROOT=$(cygpath -m "$PWD")
+
+          # llvm-mingw: clang, lld, libc++ and the mingw-w64 runtime, built with Control Flow Guard
+          case "$LLVM_MINGW" in
+            ucrt-x86_64) SHA=$LLVM_MINGW_SHA256_UCRT_X86_64 ;;
+            ucrt-aarch64) SHA=$LLVM_MINGW_SHA256_UCRT_AARCH64 ;;
+            msvcrt-x86_64) SHA=$LLVM_MINGW_SHA256_MSVCRT_X86_64 ;;
+          esac
+          NAME="llvm-mingw-${LLVM_MINGW_VERSION}-${LLVM_MINGW}"
+          curl -sSfL -o llvm-mingw.zip "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_VERSION}/${NAME}.zip"
+          echo "${SHA}  llvm-mingw.zip" | sha256sum -c -
+          /c/Windows/System32/tar.exe -xf llvm-mingw.zip
+          export PATH="$PWD/$NAME/bin:$PATH"
+          "$TARGET-clang" --version | head -1
+
+          curl -sSfL -o zlib.tar.gz "https://github.com/madler/zlib/releases/download/v${ZLIB_VERSION}/zlib-${ZLIB_VERSION}.tar.gz"
+          echo "${ZLIB_SHA256}  zlib.tar.gz" | sha256sum -c -
+          tar -xzf zlib.tar.gz
+
+          # Control Flow Guard, stack protector, and debug information that goes to a separate PDB only.
+          # BinSkim requires SHA-256 source file hashes in the PDB.
+          HARDENING_FLAGS="-mguard=cf -fstack-protector-strong -g -gcodeview -Xclang -gsrc-hash=sha256"
+          LINK_FLAGS="-static -mguard=cf -Wl,--gc-sections -Wl,--pdb= -Wl,-Xlink=-pdbaltpath:%_PDB% -Wl,-Map=$ROOT/questpdf_qpdf.map $ARCH_LINK_FLAGS"
+
+          # zlib is built here with the same flags and linked statically.
+          # pkg-config is disabled, so that qpdf cannot find another zlib on the runner.
+          cmake -G Ninja -S "zlib-$ZLIB_VERSION" -B zlib-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER="$TARGET-clang" \
+            -DCMAKE_C_FLAGS="-ffunction-sections -fdata-sections $HARDENING_FLAGS" \
+            -DZLIB_BUILD_SHARED=OFF -DZLIB_BUILD_TESTING=OFF -DZLIB_BUILD_MINIZIP=OFF -DCMAKE_INSTALL_PREFIX="$ROOT/zlib-install"
+          cmake --build zlib-build --parallel
+          cmake --install zlib-build
+
           cd qpdf
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_STATIC_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DUSE_IMPLICIT_CRYPTO=OFF -DREQUIRE_CRYPTO_NATIVE=ON -DCMAKE_CXX_FLAGS="$QPDF_CXX_FLAGS" -DCMAKE_SHARED_LINKER_FLAGS="-static -Wl,--gc-sections -s"
+          cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER="$TARGET-clang" -DCMAKE_CXX_COMPILER="$TARGET-clang++" -DBUILD_STATIC_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DUSE_IMPLICIT_CRYPTO=OFF -DREQUIRE_CRYPTO_NATIVE=ON -DCMAKE_CXX_FLAGS="$QPDF_CXX_FLAGS $HARDENING_FLAGS" -DCMAKE_C_FLAGS="-ffunction-sections -fdata-sections $HARDENING_FLAGS" -DCMAKE_SHARED_LINKER_FLAGS="$LINK_FLAGS" \
+            -DPKG_CONFIG_EXECUTABLE=OFF -DZLIB_H_PATH="$ROOT/zlib-install/include" -DZLIB_LIB_PATH="$ROOT/zlib-install/lib/libzs.a"
           cmake --build build --parallel --target libqpdf
+
+          mkdir -p ../symbols
+          cp build/libqpdf/questpdf_qpdf.pdb ../questpdf_qpdf.map ../symbols/
 
 
       - name: Build QPDF Linux (manylinux)
@@ -189,11 +215,69 @@ jobs:
         run: strip -x output/runtimes/${{ matrix.runtime.name }}/native/libquestpdf_qpdf.dylib
 
 
+      - name: Verify hardening (Windows)
+        if: startsWith(matrix.runtime.name, 'win-')
+        shell: bash
+        run: |
+          # Fails if the DLL lacks Control Flow Guard (flag and function table), ASLR, high-entropy ASLR (64-bit)
+          # or DEP, imports an unexpected DLL, misses an export used by the managed code, or ships debug information.
+          python .github/scripts/check-windows-dll.py output/runtimes/${{ matrix.runtime.name }}/native/questpdf_qpdf.dll \
+            --machine ${{ matrix.runtime.machine }} --allowed-imports '${{ matrix.runtime.allowed-imports }}' \
+            --require-exports managed/NativeQpdf/QpdfAPI.cs ${{ matrix.runtime.check-flags }} || RESULT=1
+
+          # The stack protector of mingw-w64 uses a global guard value, set from rand_s() when the DLL loads,
+          # instead of the MSVC security cookie in the load config. Check that it is linked.
+          for symbol in __stack_chk_guard __stack_chk_fail; do
+            grep -m1 -E "[[:space:]]_?${symbol}[[:space:]]*\$" symbols/questpdf_qpdf.map || { echo "FAIL: $symbol is not linked"; RESULT=1; }
+          done
+
+          # Every object compiled here (qpdf and zlib) must be compiled with Control Flow Guard.
+          # x86 is linked with --no-seh, so no object may register an SEH handler.
+          SEH_CHECK=""
+          if [ "${{ matrix.runtime.machine }}" = x86 ]; then SEH_CHECK=--no-seh-handlers; fi
+          python .github/scripts/check-cfg-objects.py --require-all --list $SEH_CHECK \
+            qpdf/build/libqpdf/CMakeFiles/libqpdf_object.dir/*.obj zlib-install/lib/libzs.a || RESULT=1
+          if [ -n "$SEH_CHECK" ]; then
+            LIB="llvm-mingw-${LLVM_MINGW_VERSION}-${{ matrix.runtime.llvm-mingw }}/${{ matrix.runtime.target }}/lib"
+            python .github/scripts/check-cfg-objects.py $SEH_CHECK $LIB/libc++.a $LIB/libunwind.a $LIB/libmingw32.a \
+              $LIB/libmingwex.a $LIB/libmsvcrt.a $LIB/libssp.a $LIB/dllcrt2.o $LIB/crtbegin.o $LIB/crtend.o || RESULT=1
+          fi
+
+          exit ${RESULT:-0}
+
+
+      - name: Run BinSkim (Windows)
+        if: startsWith(matrix.runtime.name, 'win-')
+        shell: bash
+        run: |
+          curl -sSfL -o binskim.nupkg "https://api.nuget.org/v3-flatcontainer/microsoft.codeanalysis.binskim/${BINSKIM_VERSION}/microsoft.codeanalysis.binskim.${BINSKIM_VERSION}.nupkg"
+          echo "${BINSKIM_SHA256}  binskim.nupkg" | sha256sum -c -
+          mkdir binskim binskim-input
+          /c/Windows/System32/tar.exe -xf binskim.nupkg -C binskim
+          cp output/runtimes/${{ matrix.runtime.name }}/native/questpdf_qpdf.dll symbols/questpdf_qpdf.pdb binskim-input/
+
+          binskim/tools/win-x64/BinSkim.exe analyze binskim-input/questpdf_qpdf.dll --output symbols/binskim.sarif \
+            --sympath "$(cygpath -w "$PWD/binskim-input")" --level Error Warning --kind Fail Pass > binskim.log 2>&1 || true
+          tail -3 binskim.log
+
+          # Allowed: BA2012 (DoNotModifyStackProtectionCookie) cannot find an MSVC security cookie in the load config.
+          # The mingw-w64 stack protector keeps its guard value in __stack_chk_guard instead (checked in the step above).
+          python .github/scripts/summarize-sarif.py symbols/binskim.sarif --allow BA2012 --fail-on-error
+
+
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: questpdf-native-libraries-${{ matrix.runtime.name }}
           path: output
+
+
+      - name: Upload symbols and BinSkim results (Windows)
+        if: ${{ !cancelled() && startsWith(matrix.runtime.name, 'win-') }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: questpdf-symbols-${{ matrix.runtime.name }}
+          path: symbols
 
 
       - name: Setup .NET 10.0 SDK (Windows)
@@ -223,6 +307,19 @@ jobs:
           echo "DOTNET_ROOT=$INSTALL_DIR" >> $GITHUB_ENV
 
 
+      - name: Turn on CET shadow stacks for the tests (Windows x64)
+        if: matrix.runtime.name == 'win-x64'
+        shell: powershell
+        run: |
+          # The x64 DLL is marked CET compatible. .NET 9+ app hosts are CET compatible too, so apps run with
+          # hardware-enforced shadow stacks on CPUs that support them. Run the tests the same way, so that a
+          # shadow stack violation in the DLL (for example, while qpdf handles an exception) fails them.
+          # ProcessMitigationTests reports whether the runner's CPU supports CET, and fails if it does but
+          # shadow stacks are off.
+          Set-ProcessMitigation -Name testhost.exe -Enable UserShadowStack
+          Add-Content -Path $env:GITHUB_ENV -Value "QPDF_EXPECT_SHADOW_STACK=1"
+
+
       - name: Test build artifacts
         shell: bash
         run: |
@@ -238,8 +335,14 @@ jobs:
           exit ${TEST_RESULT:-0}
 
 
+      - name: Show process mitigations of the tests (Windows)
+        if: ${{ !cancelled() && startsWith(matrix.runtime.name, 'win-') }}
+        shell: bash
+        run: cat testOutput/${{ matrix.runtime.name }}/process_mitigations.txt
+
+
       - name: Upload test results
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: ${{ !cancelled() }}
         with:
           name: questpdf-test-results-${{ matrix.runtime.name }}
@@ -253,7 +356,7 @@ jobs:
     steps:
       - name: Merge native libraries
         if: ${{ needs.main.result == 'success' }}
-        uses: actions/upload-artifact/merge@v4
+        uses: actions/upload-artifact/merge@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: questpdf-native-libraries
           pattern: questpdf-native-libraries-*
@@ -262,7 +365,7 @@ jobs:
 
       - name: Merge test results
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact/merge@v4
+        uses: actions/upload-artifact/merge@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: questpdf-test-results
           pattern: questpdf-test-results-*
