@@ -126,7 +126,7 @@ jobs:
           curl -sSfL -o llvm-mingw.zip "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_VERSION}/${NAME}.zip"
           echo "${SHA}  llvm-mingw.zip" | sha256sum -c -
           /c/Windows/System32/tar.exe -xf llvm-mingw.zip
-          export PATH="$ROOT/$NAME/bin:$PATH"
+          export PATH="$PWD/$NAME/bin:$PATH"
           "$TARGET-clang" --version | head -1
 
           curl -sSfL -o zlib.tar.gz "https://github.com/madler/zlib/releases/download/v${ZLIB_VERSION}/zlib-${ZLIB_VERSION}.tar.gz"
