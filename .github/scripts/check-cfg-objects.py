@@ -6,8 +6,11 @@ sets bit 0x800 in the value of the object's @feat.00 symbol. This script reads o
 
 Only objects that contain code are counted: an object without code makes no indirect calls.
 
-usage: check-cfg-objects.py [--require-all] FILE...
-  --require-all  exit with status 1 unless every object with code is compiled with CFG
+usage: check-cfg-objects.py [--require-all] [--list] [--no-seh-handlers] FILE...
+  --require-all      exit with status 1 unless every object with code is compiled with CFG
+  --list             list the objects with code but without CFG
+  --no-seh-handlers  exit with status 1 if an x86 object registers SEH handlers (a non-empty
+                     .sxdata section). Used for an x86 DLL that is linked with --no-seh.
 """
 import argparse
 import struct
@@ -19,33 +22,54 @@ SCN_MEM_EXECUTE = 0x20000000
 BIGOBJ_CLASS_ID = bytes.fromhex("c7a1bad1eebaa94baf20faf66aa4dcb8")
 
 
-def coff_object_status(data):
-    """Returns 'cfg', 'no-cfg', 'no-code' or 'skip' (import stub, bitcode, unknown format)."""
+def coff_layout(data):
+    """Returns (section_count, section_offset, symtab, symbol_count, symbol_size) of a COFF object,
+    or None for an import stub, LLVM bitcode or an unknown format."""
     if len(data) < 20:
-        return "skip"
+        return None
     sig1, sig2 = struct.unpack_from("<HH", data, 0)
     if sig1 == 0 and sig2 == 0xFFFF:
         version = struct.unpack_from("<H", data, 4)[0]
         if version >= 2 and data[12:28] == BIGOBJ_CLASS_ID:
             section_count, symtab, symbol_count = struct.unpack_from("<III", data, 44)
-            section_offset, symbol_size, section_field = 56, 20, "<i"
-        else:
-            return "skip"  # short import object
-    elif data[:4] == b"BC\xc0\xde":
-        return "skip"  # LLVM bitcode
-    else:
-        section_count = struct.unpack_from("<H", data, 2)[0]
-        symtab, symbol_count = struct.unpack_from("<II", data, 8)
-        optional_size = struct.unpack_from("<H", data, 16)[0]
-        section_offset, symbol_size, section_field = 20 + optional_size, 18, "<h"
+            return section_count, 56, symtab, symbol_count, 20
+        return None  # short import object
+    if data[:4] == b"BC\xc0\xde":
+        return None  # LLVM bitcode
+    section_count = struct.unpack_from("<H", data, 2)[0]
+    symtab, symbol_count = struct.unpack_from("<II", data, 8)
+    optional_size = struct.unpack_from("<H", data, 16)[0]
+    return section_count, 20 + optional_size, symtab, symbol_count, 18
 
-    has_code = False
+
+def sections(data, layout):
+    """Yields (name, raw_size, characteristics) for each section header."""
+    section_count, section_offset = layout[0], layout[1]
     for i in range(section_count):
         header = section_offset + 40 * i
+        name = data[header:header + 8].rstrip(b"\0")
         raw_size = struct.unpack_from("<I", data, header + 16)[0]
         characteristics = struct.unpack_from("<I", data, header + 36)[0]
-        if raw_size and characteristics & (SCN_CNT_CODE | SCN_MEM_EXECUTE):
-            has_code = True
+        yield name, raw_size, characteristics
+
+
+def seh_handler_count(data):
+    """Number of SafeSEH handlers an x86 object registers: the .sxdata section holds 4 bytes per handler."""
+    layout = coff_layout(data)
+    if layout is None:
+        return 0
+    return sum(size // 4 for name, size, _ in sections(data, layout) if name == b".sxdata")
+
+
+def coff_object_status(data):
+    """Returns 'cfg', 'no-cfg', 'no-code' or 'skip' (import stub, bitcode, unknown format)."""
+    layout = coff_layout(data)
+    if layout is None:
+        return "skip"
+    _, _, symtab, symbol_count, symbol_size = layout
+
+    has_code = any(size and characteristics & (SCN_CNT_CODE | SCN_MEM_EXECUTE)
+                   for _, size, characteristics in sections(data, layout))
 
     strings = symtab + symbol_size * symbol_count
     feat = None
@@ -113,6 +137,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--require-all", action="store_true")
     parser.add_argument("--list", action="store_true", help="list the objects with code but without CFG")
+    parser.add_argument("--no-seh-handlers", action="store_true", help="fail if an object registers SEH handlers")
     parser.add_argument("files", nargs="+")
     args = parser.parse_args()
 
@@ -120,14 +145,18 @@ def main():
     for path in args.files:
         counts = {"cfg": 0, "no-cfg": 0, "no-code": 0, "skip": 0}
         missing = []
+        seh = []
         for name, body in file_objects(path):
             try:
                 status = coff_object_status(body)
+                handlers = seh_handler_count(body)
             except (struct.error, ValueError):
-                status = "skip"
+                status, handlers = "skip", 0
             counts[status] += 1
             if status == "no-cfg":
                 missing.append(name)
+            if handlers:
+                seh.append(f"{name} ({handlers})")
         with_code = counts["cfg"] + counts["no-cfg"]
         verdict = "all CFG" if with_code and not counts["no-cfg"] else ("no code" if not with_code else "NOT all CFG")
         print(f"{path}: {counts['cfg']}/{with_code} objects with code compiled with CFG "
@@ -137,6 +166,10 @@ def main():
                 print(f"   without CFG: {name}")
         if args.require_all and (counts["no-cfg"] or not with_code):
             ok = False
+        if args.no_seh_handlers:
+            print(f"   objects that register SEH handlers: {', '.join(seh) if seh else 'none'}")
+            if seh:
+                ok = False
     sys.exit(0 if ok else 1)
 
 

@@ -3,6 +3,10 @@
 Reads the PE file directly (Python standard library only), so the check does not depend on
 the toolchain that built the DLL. Exits with status 1 and lists every problem found.
 
+Always checked: machine type, ASLR (and high-entropy ASLR on 64-bit), DEP, Control Flow Guard
+(the GUARD_CF flag and a non-empty guard function table), the imported DLLs, no debug information
+in the DLL (no .debug* sections, no COFF symbol table) and no build path in the PDB reference.
+
 usage: check-windows-dll.py DLL --machine x64|x86|arm64 --allowed-imports a.dll,b-*.dll
                             [--require-exports FILE.cs] [--safeseh] [--cetcompat] [--gs-cookie]
 """
@@ -23,6 +27,7 @@ DLLCHAR_GUARD_CF = 0x4000
 GUARD_CF_INSTRUMENTED = 0x00000100
 GUARD_CF_FUNCTION_TABLE_PRESENT = 0x00000400
 
+DEBUG_TYPE_CODEVIEW = 2
 DEBUG_TYPE_EX_DLLCHARACTERISTICS = 20
 EX_DLLCHAR_CET_COMPAT = 0x01
 
@@ -41,6 +46,7 @@ class PE:
         coff = pe_offset + 4
         self.machine = self.u16(coff)
         section_count = self.u16(coff + 2)
+        self.symbol_table = self.u32(coff + 8)
         optional_size = self.u16(coff + 16)
         opt = coff + 20
         magic = self.u16(opt)
@@ -57,11 +63,13 @@ class PE:
         dir_count = self.u32(dir_offset - 4)
         self.dirs = [(self.u32(dir_offset + 8 * i), self.u32(dir_offset + 8 * i + 4)) for i in range(dir_count)]
         self.sections = []
+        self.section_names = []
         sec = opt + optional_size
         for i in range(section_count):
             s = sec + 40 * i
             vsize, va, raw_size, raw_ptr = struct.unpack_from("<IIII", self.data, s + 8)
             self.sections.append((va, max(vsize, raw_size), raw_ptr))
+            self.section_names.append(self.data[s:s + 8].rstrip(b"\0").decode("ascii", "replace"))
 
     def u16(self, offset):
         return struct.unpack_from("<H", self.data, offset)[0]
@@ -140,19 +148,29 @@ class PE:
                 result[name] = self.ptr(offset + field_offset)
         return result
 
-    def ex_dll_characteristics(self):
+    def debug_entries(self):
+        """Yields (type, size, file pointer) for each debug directory entry."""
         rva, size = self.directory(DIR_DEBUG)
         if rva == 0:
-            return 0
+            return
         offset = self.rva_to_offset(rva)
         for i in range(size // 28):
             entry = offset + 28 * i
-            debug_type = self.u32(entry + 12)
-            data_size = self.u32(entry + 16)
-            data_pointer = self.u32(entry + 24)
+            yield self.u32(entry + 12), self.u32(entry + 16), self.u32(entry + 24)
+
+    def ex_dll_characteristics(self):
+        for debug_type, data_size, data_pointer in self.debug_entries():
             if debug_type == DEBUG_TYPE_EX_DLLCHARACTERISTICS and data_size >= 4:
                 return self.u32(data_pointer)
         return 0
+
+    def pdb_path(self):
+        """The PDB file name stored in the CodeView (RSDS) debug record, or None."""
+        for debug_type, data_size, data_pointer in self.debug_entries():
+            if debug_type == DEBUG_TYPE_CODEVIEW and self.data[data_pointer:data_pointer + 4] == b"RSDS":
+                start = data_pointer + 24
+                return self.data[start:self.data.index(b"\0", start)].decode("utf-8", "replace")
+        return None
 
 
 def managed_imports(cs_file):
@@ -202,9 +220,24 @@ def check(args):
             problems.append("load config: no security cookie (/GS)")
         if args.safeseh and not dc & DLLCHAR_NO_SEH:
             if lc["SEHandlerTable"] == 0 or lc["SEHandlerCount"] == 0:
-                problems.append("SafeSEH: no safe exception handler table")
+                problems.append("SafeSEH: no safe exception handler table and NO_SEH not set")
     if args.safeseh and lc is None and not dc & DLLCHAR_NO_SEH:
         problems.append("SafeSEH: no load config and NO_SEH not set")
+
+    if not pe.is64:
+        lines.append("SEH: " + ("NO_SEH (the DLL has no SEH handlers)" if dc & DLLCHAR_NO_SEH else
+                                f"SafeSEH table with {lc['SEHandlerCount'] if lc else 0} handlers"))
+
+    lines.append("sections: " + " ".join(pe.section_names))
+    debug_sections = [name for name in pe.section_names if name.startswith((".debug", "/"))]
+    if debug_sections:
+        problems.append(f"debug information is shipped in the DLL: sections {' '.join(debug_sections)}")
+    if pe.symbol_table:
+        problems.append("the DLL has a COFF symbol table (not stripped)")
+    pdb = pe.pdb_path()
+    lines.append(f"PDB reference: {pdb or 'none'}")
+    if pdb and ("/" in pdb or "\\" in pdb):
+        problems.append(f"the PDB reference contains a build path: {pdb}")
 
     ex = pe.ex_dll_characteristics()
     lines.append(f"CET compatible: {'yes' if ex & EX_DLLCHAR_CET_COMPAT else 'no'}")
