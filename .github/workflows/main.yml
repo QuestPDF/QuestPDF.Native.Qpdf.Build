@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 env:
-  QPDF_BRANCH: "12.4.2"
+  QPDF_BRANCH: "12.4.3"
 
 jobs:
   main:
@@ -42,7 +42,8 @@ jobs:
 
     env:
       MACOSX_DEPLOYMENT_TARGET: "12.0"
-      QPDF_CXX_FLAGS: "-Os -ffunction-sections -fdata-sections -fvisibility=hidden -fvisibility-inlines-hidden"
+      QPDF_CXX_FLAGS: "-ffunction-sections -fdata-sections -fvisibility=hidden -fvisibility-inlines-hidden"
+      QPDF_HARDENING_FLAGS: "-fstack-protector-strong -D_FORTIFY_SOURCE=2"
 
     steps:
       - uses: actions/checkout@v4
@@ -137,7 +138,7 @@ jobs:
           # Each `run:` block gets a fresh shell, so we re-source it here.
           source /opt/rh/gcc-toolset-*/enable
           cd qpdf
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_STATIC_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DUSE_IMPLICIT_CRYPTO=OFF -DREQUIRE_CRYPTO_NATIVE=ON -DCMAKE_CXX_FLAGS="$QPDF_CXX_FLAGS" -DCMAKE_SHARED_LINKER_FLAGS="-Wl,--gc-sections -Wl,--exclude-libs,ALL -s"
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_STATIC_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DUSE_IMPLICIT_CRYPTO=OFF -DREQUIRE_CRYPTO_NATIVE=ON -DCMAKE_CXX_FLAGS="$QPDF_CXX_FLAGS $QPDF_HARDENING_FLAGS" -DCMAKE_C_FLAGS="$QPDF_HARDENING_FLAGS" -DCMAKE_SHARED_LINKER_FLAGS="-Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,-z,relro,-z,now -s"
           cmake --build build --parallel --target libqpdf
 
 
@@ -146,7 +147,7 @@ jobs:
         shell: bash
         run: |
           cd qpdf
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_STATIC_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DUSE_IMPLICIT_CRYPTO=OFF -DREQUIRE_CRYPTO_NATIVE=ON -DCMAKE_INCLUDE_PATH=/usr/local/include -DCMAKE_LIBRARY_PATH=/usr/local/lib64 -DCMAKE_CXX_FLAGS="$QPDF_CXX_FLAGS" -DCMAKE_SHARED_LINKER_FLAGS="-Wl,--gc-sections -Wl,--exclude-libs,ALL -s"
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_STATIC_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DUSE_IMPLICIT_CRYPTO=OFF -DREQUIRE_CRYPTO_NATIVE=ON -DCMAKE_INCLUDE_PATH=/usr/local/include -DCMAKE_LIBRARY_PATH=/usr/local/lib64 -DCMAKE_CXX_FLAGS="$QPDF_CXX_FLAGS $QPDF_HARDENING_FLAGS" -DCMAKE_C_FLAGS="$QPDF_HARDENING_FLAGS" -DCMAKE_SHARED_LINKER_FLAGS="-Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,-z,relro,-z,now -s"
           cmake --build build --parallel --target libqpdf
 
 
@@ -155,7 +156,7 @@ jobs:
         shell: bash
         run: |
           cd qpdf
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_STATIC_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DUSE_IMPLICIT_CRYPTO=OFF -DREQUIRE_CRYPTO_NATIVE=ON -DCMAKE_CXX_FLAGS="$QPDF_CXX_FLAGS" -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-dead_strip"
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_STATIC_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DUSE_IMPLICIT_CRYPTO=OFF -DREQUIRE_CRYPTO_NATIVE=ON -DCMAKE_CXX_FLAGS="$QPDF_CXX_FLAGS $QPDF_HARDENING_FLAGS" -DCMAKE_C_FLAGS="$QPDF_HARDENING_FLAGS" -DCMAKE_SHARED_LINKER_FLAGS="-Wl,-dead_strip"
           cmake --build build --parallel --target libqpdf
 
 
