@@ -283,9 +283,6 @@ static class QpdfAPI
 
         [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int questpdf_get_compatibility_version();
-        
-        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
-        public static extern int questpdf_check_compatibility_by_calculating_sum(int x, int y);
     
         /* JOBS */
         
