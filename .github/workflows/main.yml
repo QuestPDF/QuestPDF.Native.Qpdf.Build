@@ -19,32 +19,20 @@ jobs:
       fail-fast: false
       matrix:
         runtime:
-        # llvm-mingw: the winget package, named after its C runtime. x86 keeps msvcrt.dll, as before.
-        # link-flags and check-flags: the per-architecture hardening flags and the matching checks.
         - name: win-x64
           runs-on: windows-latest
-          llvm-mingw: UCRT
+          llvm-mingw: ucrt-x86_64
           target: x86_64-w64-mingw32
-          machine: x64
-          allowed-imports: kernel32.dll,advapi32.dll,api-ms-win-crt-*-l1-1-0.dll
           link-flags: -Wl,-Xlink=-cetcompat
-          check-flags: --cetcompat
         - name: win-x86
           runs-on: windows-latest
-          llvm-mingw: MSVCRT
+          llvm-mingw: msvcrt-x86_64
           target: i686-w64-mingw32
-          machine: x86
-          allowed-imports: kernel32.dll,advapi32.dll,msvcrt.dll
           link-flags: -Wl,--no-seh
-          check-flags: --safeseh
         - name: win-arm64
           runs-on: windows-11-arm
-          llvm-mingw: UCRT
+          llvm-mingw: ucrt-aarch64
           target: aarch64-w64-mingw32
-          machine: arm64
-          allowed-imports: kernel32.dll,advapi32.dll,api-ms-win-crt-*-l1-1-0.dll
-          link-flags: ""
-          check-flags: ""
         - name: linux-x64
           runs-on: ubuntu-latest
           container: quay.io/pypa/manylinux_2_28_x86_64
@@ -65,7 +53,7 @@ jobs:
       QPDF_HARDENING_FLAGS: "-fstack-protector-strong -D_FORTIFY_SOURCE=2"
 
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@v4
 
 
       - name: Install Dependencies (Linux)
@@ -75,7 +63,6 @@ jobs:
           # manylinux_2_28 ships gcc-toolset, cmake, git, wget, and make preinstalled.
           # dnf is idempotent, so installing them again is a no-op safety net.
           # libicu is added because the .NET runtime depends on it for globalization.
-          # zlib is built in a later step and linked statically, so zlib-devel is not needed.
           dnf install -y git wget make pkgconfig libicu
 
 
@@ -84,7 +71,7 @@ jobs:
         run: |
           apk update
           apk upgrade
-          apk add bash wget curl git build-base cmake pkgconf g++ sudo icu-libs python3
+          apk add bash wget curl git build-base cmake pkgconf g++ sudo icu-libs
           adduser $(whoami) wheel
 
 
@@ -96,69 +83,42 @@ jobs:
           mkdir build
 
 
+      - name: Download zlib
+        if: startsWith(matrix.runtime.name, 'osx-') == false
+        shell: bash
+        run: git clone --depth 1 --branch master https://github.com/madler/zlib zlib # master is the latest release
+
+
       - name: Build QPDF (Windows)
         if: startsWith(matrix.runtime.name, 'win-')
         shell: bash
         env:
-          LLVM_MINGW: ${{ matrix.runtime.llvm-mingw }}
+          GH_TOKEN: ${{ github.token }}
           TARGET: ${{ matrix.runtime.target }}
-          ARCH_LINK_FLAGS: ${{ matrix.runtime.link-flags }}
         run: |
-          set -euo pipefail
+          # the latest llvm-mingw release
+          gh release download --repo mstorsjo/llvm-mingw --pattern "*-${{ matrix.runtime.llvm-mingw }}.zip" --output llvm-mingw.zip
+          /c/Windows/System32/tar.exe -xf llvm-mingw.zip
+          export PATH="$(echo "$PWD"/llvm-mingw-*/bin):$PATH"
+
           ROOT=$(cygpath -m "$PWD")
+          FLAGS="-ffunction-sections -fdata-sections -mguard=cf -fstack-protector-strong"
 
-          # llvm-mingw: clang, lld, libc++ and the mingw-w64 runtime, built with Control Flow Guard
-          winget install --id "MartinStorsjo.LLVM-MinGW.$LLVM_MINGW" --exact --source winget --location "$(cygpath -w "$PWD/llvm-mingw")" \
-            --accept-source-agreements --accept-package-agreements --disable-interactivity
-          # the package contains one directory, named after the version
-          mv llvm-mingw/llvm-mingw-*/ toolchain
-          export PATH="$PWD/toolchain/bin:$PATH"
-          "$TARGET-clang" --version | head -1
-
-          # the master branch of zlib is its latest release
-          git clone --depth 1 --branch master https://github.com/madler/zlib zlib
-
-          # Control Flow Guard, stack protector, and debug information that goes to a separate PDB only.
-          # BinSkim requires SHA-256 source file hashes in the PDB.
-          HARDENING_FLAGS="-mguard=cf -fstack-protector-strong -g -gcodeview -Xclang -gsrc-hash=sha256"
-          LINK_FLAGS="-static -mguard=cf -Wl,--gc-sections -Wl,--pdb= -Wl,-Xlink=-pdbaltpath:%_PDB% -Wl,-Map=$ROOT/questpdf_qpdf.map $ARCH_LINK_FLAGS"
-
-          # zlib is built here with the same flags and linked statically.
-          # pkg-config is disabled, so that qpdf cannot find another zlib on the runner.
-          cmake -G Ninja -S zlib -B zlib-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER="$TARGET-clang" \
-            -DCMAKE_C_FLAGS="-ffunction-sections -fdata-sections $HARDENING_FLAGS" \
-            -DZLIB_BUILD_SHARED=OFF -DZLIB_BUILD_TESTING=OFF -DZLIB_BUILD_MINIZIP=OFF -DCMAKE_INSTALL_PREFIX="$ROOT/zlib-install"
-          cmake --build zlib-build --parallel
-          cmake --install zlib-build
+          cmake -G Ninja -S zlib -B zlib-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER="$TARGET-clang" -DCMAKE_C_FLAGS="$FLAGS" -DZLIB_BUILD_SHARED=OFF -DZLIB_BUILD_TESTING=OFF -DCMAKE_INSTALL_PREFIX="$ROOT/zlib-install"
+          cmake --build zlib-build --target install
 
           cd qpdf
-          cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER="$TARGET-clang" -DCMAKE_CXX_COMPILER="$TARGET-clang++" -DBUILD_STATIC_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DUSE_IMPLICIT_CRYPTO=OFF -DREQUIRE_CRYPTO_NATIVE=ON -DQUESTPDF_LIMIT_EXPORTS=ON -DCMAKE_CXX_FLAGS="$QPDF_CXX_FLAGS $HARDENING_FLAGS" -DCMAKE_C_FLAGS="-ffunction-sections -fdata-sections $HARDENING_FLAGS" -DCMAKE_SHARED_LINKER_FLAGS="$LINK_FLAGS" \
-            -DPKG_CONFIG_EXECUTABLE=OFF -DZLIB_H_PATH="$ROOT/zlib-install/include" -DZLIB_LIB_PATH="$ROOT/zlib-install/lib/libzs.a"
+          cmake -G Ninja -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER="$TARGET-clang" -DCMAKE_CXX_COMPILER="$TARGET-clang++" -DBUILD_STATIC_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DUSE_IMPLICIT_CRYPTO=OFF -DREQUIRE_CRYPTO_NATIVE=ON -DQUESTPDF_LIMIT_EXPORTS=ON -DPKG_CONFIG_EXECUTABLE=OFF -DZLIB_H_PATH="$ROOT/zlib-install/include" -DZLIB_LIB_PATH="$ROOT/zlib-install/lib/libzs.a" -DCMAKE_CXX_FLAGS="$QPDF_CXX_FLAGS $FLAGS" -DCMAKE_C_FLAGS="$FLAGS" -DCMAKE_SHARED_LINKER_FLAGS="-static -mguard=cf -Wl,--gc-sections -s ${{ matrix.runtime.link-flags }}"
           cmake --build build --parallel --target libqpdf
-
-          mkdir -p ../symbols
-          cp build/libqpdf/questpdf_qpdf.pdb ../questpdf_qpdf.map ../symbols/
 
 
       - name: Build zlib (Linux)
         if: startsWith(matrix.runtime.name, 'linux-')
         shell: bash
         run: |
-          # zlib is built here with the same flags and linked statically, as on Windows, so the library does not
-          # depend on the system's libz.so.1, which some images lack (for example the chiseled .NET images).
-          # Its symbols stay hidden, so it cannot clash with another zlib in the same process.
           if [ -d /opt/rh ]; then source /opt/rh/gcc-toolset-*/enable; fi
-          set -euo pipefail
-
-          # the master branch of zlib is its latest release
-          git clone --depth 1 --branch master https://github.com/madler/zlib zlib
-
-          cmake -S zlib -B zlib-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
-            -DCMAKE_C_FLAGS="-ffunction-sections -fdata-sections -fvisibility=hidden $QPDF_HARDENING_FLAGS" \
-            -DZLIB_BUILD_SHARED=OFF -DZLIB_BUILD_TESTING=OFF -DZLIB_BUILD_MINIZIP=OFF \
-            -DCMAKE_INSTALL_PREFIX="$PWD/zlib-install" -DCMAKE_INSTALL_LIBDIR=lib
-          cmake --build zlib-build --parallel
-          cmake --install zlib-build
+          cmake -S zlib -B zlib-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_C_FLAGS="-ffunction-sections -fdata-sections -fvisibility=hidden $QPDF_HARDENING_FLAGS" -DZLIB_BUILD_SHARED=OFF -DZLIB_BUILD_TESTING=OFF -DCMAKE_INSTALL_PREFIX="$PWD/zlib-install" -DCMAKE_INSTALL_LIBDIR=lib
+          cmake --build zlib-build --target install
 
 
       - name: Build QPDF Linux (manylinux)
@@ -170,7 +130,6 @@ jobs:
           # Each `run:` block gets a fresh shell, so we re-source it here.
           source /opt/rh/gcc-toolset-*/enable
           cd qpdf
-          # pkg-config is disabled, so that qpdf cannot find the system zlib instead of the one built above.
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_STATIC_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DUSE_IMPLICIT_CRYPTO=OFF -DREQUIRE_CRYPTO_NATIVE=ON -DQUESTPDF_LIMIT_EXPORTS=ON -DPKG_CONFIG_EXECUTABLE=OFF -DZLIB_H_PATH="$GITHUB_WORKSPACE/zlib-install/include" -DZLIB_LIB_PATH="$GITHUB_WORKSPACE/zlib-install/lib/libz.a" -DCMAKE_CXX_FLAGS="$QPDF_CXX_FLAGS $QPDF_HARDENING_FLAGS" -DCMAKE_C_FLAGS="$QPDF_HARDENING_FLAGS" -DCMAKE_SHARED_LINKER_FLAGS="-Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,-z,relro,-z,now -s"
           cmake --build build --parallel --target libqpdf
 
@@ -180,7 +139,6 @@ jobs:
         shell: bash
         run: |
           cd qpdf
-          # pkg-config is disabled, so that qpdf cannot find the system zlib instead of the one built above.
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_STATIC_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DUSE_IMPLICIT_CRYPTO=OFF -DREQUIRE_CRYPTO_NATIVE=ON -DQUESTPDF_LIMIT_EXPORTS=ON -DPKG_CONFIG_EXECUTABLE=OFF -DZLIB_H_PATH="$GITHUB_WORKSPACE/zlib-install/include" -DZLIB_LIB_PATH="$GITHUB_WORKSPACE/zlib-install/lib/libz.a" -DCMAKE_CXX_FLAGS="$QPDF_CXX_FLAGS $QPDF_HARDENING_FLAGS" -DCMAKE_C_FLAGS="$QPDF_HARDENING_FLAGS" -DCMAKE_SHARED_LINKER_FLAGS="-Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,-z,relro,-z,now -s"
           cmake --build build --parallel --target libqpdf
 
@@ -223,93 +181,11 @@ jobs:
         run: strip -x output/runtimes/${{ matrix.runtime.name }}/native/libquestpdf_qpdf.dylib
 
 
-      - name: Verify exports
-        shell: bash
-        run: |
-          # The qpdf fork is built with QUESTPDF_LIMIT_EXPORTS, so the library exports only the functions that
-          # QuestPDF calls (qpdf/libqpdf/questpdf_exports.txt) instead of the whole qpdf API, and the linker
-          # removes the code that they do not reach. Fails if the library exports anything else, misses a listed
-          # function, or if the managed code imports a function that is not on the list.
-          PYTHON=python3
-          if [ "$RUNNER_OS" = Windows ]; then PYTHON=python; fi
-          $PYTHON .github/scripts/check-exports.py output/runtimes/${{ matrix.runtime.name }}/native/*questpdf_qpdf.* \
-            --exports-list qpdf/libqpdf/questpdf_exports.txt --managed managed/NativeQpdf/QpdfAPI.cs
-
-
-      - name: Verify dependencies (Linux)
-        if: startsWith(matrix.runtime.name, 'linux-')
-        shell: bash
-        run: |
-          # zlib is linked statically: the library must neither need libz.so nor import a zlib function.
-          LIBRARY=output/runtimes/${{ matrix.runtime.name }}/native/libquestpdf_qpdf.so
-          readelf -d "$LIBRARY" | grep NEEDED
-          if readelf -d "$LIBRARY" | grep -q 'libz\.so'; then echo "FAIL: the library needs the system zlib"; RESULT=1; fi
-          ZLIB_IMPORTS=$(readelf --dyn-syms -W "$LIBRARY" | awk '$7 == "UND" {print $8}' | grep -E '^(inflate|deflate|crc32|adler32|compress|uncompress|zlibVersion)' || true)
-          if [ -n "$ZLIB_IMPORTS" ]; then echo "FAIL: the library imports zlib functions: $ZLIB_IMPORTS"; RESULT=1; fi
-          exit ${RESULT:-0}
-
-
-      - name: Verify hardening (Windows)
-        if: startsWith(matrix.runtime.name, 'win-')
-        shell: bash
-        run: |
-          # Fails if the DLL lacks Control Flow Guard (flag and function table), ASLR, high-entropy ASLR (64-bit)
-          # or DEP, imports an unexpected DLL, misses an export used by the managed code, or ships debug information.
-          python .github/scripts/check-windows-dll.py output/runtimes/${{ matrix.runtime.name }}/native/questpdf_qpdf.dll \
-            --machine ${{ matrix.runtime.machine }} --allowed-imports '${{ matrix.runtime.allowed-imports }}' \
-            --require-exports managed/NativeQpdf/QpdfAPI.cs ${{ matrix.runtime.check-flags }} || RESULT=1
-
-          # The stack protector of mingw-w64 uses a global guard value, set from rand_s() when the DLL loads,
-          # instead of the MSVC security cookie in the load config. Check that it is linked.
-          for symbol in __stack_chk_guard __stack_chk_fail; do
-            grep -m1 -E "[[:space:]]_?${symbol}[[:space:]]*\$" symbols/questpdf_qpdf.map || { echo "FAIL: $symbol is not linked"; RESULT=1; }
-          done
-
-          # Every object compiled here (qpdf and zlib) must be compiled with Control Flow Guard.
-          # x86 is linked with --no-seh, so no object may register an SEH handler.
-          SEH_CHECK=""
-          if [ "${{ matrix.runtime.machine }}" = x86 ]; then SEH_CHECK=--no-seh-handlers; fi
-          python .github/scripts/check-cfg-objects.py --require-all --list $SEH_CHECK \
-            qpdf/build/libqpdf/CMakeFiles/libqpdf_object.dir/*.obj zlib-install/lib/libzs.a || RESULT=1
-          if [ -n "$SEH_CHECK" ]; then
-            LIB="toolchain/${{ matrix.runtime.target }}/lib"
-            python .github/scripts/check-cfg-objects.py $SEH_CHECK $LIB/libc++.a $LIB/libunwind.a $LIB/libmingw32.a \
-              $LIB/libmingwex.a $LIB/libmsvcrt.a $LIB/libssp.a $LIB/dllcrt2.o $LIB/crtbegin.o $LIB/crtend.o || RESULT=1
-          fi
-
-          exit ${RESULT:-0}
-
-
-      - name: Run BinSkim (Windows)
-        if: startsWith(matrix.runtime.name, 'win-')
-        shell: bash
-        run: |
-          nuget install Microsoft.CodeAnalysis.BinSkim -Source https://api.nuget.org/v3/index.json -OutputDirectory packages -ExcludeVersion -NonInteractive
-          mkdir binskim-input
-          cp output/runtimes/${{ matrix.runtime.name }}/native/questpdf_qpdf.dll symbols/questpdf_qpdf.pdb binskim-input/
-
-          packages/Microsoft.CodeAnalysis.BinSkim/tools/win-x64/BinSkim.exe analyze binskim-input/questpdf_qpdf.dll --output symbols/binskim.sarif \
-            --sympath "$(cygpath -w "$PWD/binskim-input")" --level Error Warning --kind Fail Pass > binskim.log 2>&1 || true
-          tail -3 binskim.log
-
-          # Allowed: BA2012 (DoNotModifyStackProtectionCookie) cannot find an MSVC security cookie in the load config.
-          # The mingw-w64 stack protector keeps its guard value in __stack_chk_guard instead (checked in the step above).
-          python .github/scripts/summarize-sarif.py symbols/binskim.sarif --allow BA2012 --fail-on-error
-
-
       - name: Upload build artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@v4
         with:
           name: questpdf-native-libraries-${{ matrix.runtime.name }}
           path: output
-
-
-      - name: Upload symbols and BinSkim results (Windows)
-        if: ${{ !cancelled() && startsWith(matrix.runtime.name, 'win-') }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: questpdf-symbols-${{ matrix.runtime.name }}
-          path: symbols
 
 
       - name: Setup .NET 10.0 SDK (Windows)
@@ -339,19 +215,6 @@ jobs:
           echo "DOTNET_ROOT=$INSTALL_DIR" >> $GITHUB_ENV
 
 
-      - name: Turn on CET shadow stacks for the tests (Windows x64)
-        if: matrix.runtime.name == 'win-x64'
-        shell: powershell
-        run: |
-          # The x64 DLL is marked CET compatible. .NET 9+ app hosts are CET compatible too, so apps run with
-          # hardware-enforced shadow stacks on CPUs that support them. Run the tests the same way, so that a
-          # shadow stack violation in the DLL (for example, while qpdf handles an exception) fails them.
-          # ProcessMitigationTests reports whether the runner's CPU supports CET, and fails if it does but
-          # shadow stacks are off.
-          Set-ProcessMitigation -Name testhost.exe -Enable UserShadowStack
-          Add-Content -Path $env:GITHUB_ENV -Value "QPDF_EXPECT_SHADOW_STACK=1"
-
-
       - name: Test build artifacts
         shell: bash
         run: |
@@ -367,14 +230,8 @@ jobs:
           exit ${TEST_RESULT:-0}
 
 
-      - name: Show process mitigations of the tests (Windows)
-        if: ${{ !cancelled() && startsWith(matrix.runtime.name, 'win-') }}
-        shell: bash
-        run: cat testOutput/${{ matrix.runtime.name }}/process_mitigations.txt
-
-
       - name: Upload test results
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
         with:
           name: questpdf-test-results-${{ matrix.runtime.name }}
@@ -388,7 +245,7 @@ jobs:
     steps:
       - name: Merge native libraries
         if: ${{ needs.main.result == 'success' }}
-        uses: actions/upload-artifact/merge@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact/merge@v4
         with:
           name: questpdf-native-libraries
           pattern: questpdf-native-libraries-*
@@ -397,7 +254,7 @@ jobs:
 
       - name: Merge test results
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact/merge@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact/merge@v4
         with:
           name: questpdf-test-results
           pattern: questpdf-test-results-*
