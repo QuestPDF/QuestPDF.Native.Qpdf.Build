@@ -6,7 +6,7 @@ namespace QuestPDF.Qpdf;
 
 static class QpdfAPI
 {
-    const int ExpectedNativeLibraryVersion = 6;
+    const int ExpectedNativeLibraryVersion = 7;
 
     /// <summary>
     /// The job configuration references in-memory buffers with this prefix in place of file paths.
