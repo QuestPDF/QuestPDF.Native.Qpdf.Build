@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 env:
-  QPDF_BRANCH: "12.4.3"
+  QPDF_BRANCH: "12.4.3-limit-exports-experiment"
   # Windows: toolchain and BinSkim; Windows and Linux: zlib. Pinned by version and SHA-256.
   LLVM_MINGW_VERSION: "20261202"
   LLVM_MINGW_SHA256_UCRT_X86_64: "89853ceeae5863c9e69b13576d0da910b586aff5b250a3a4c2951cd71b497158"
