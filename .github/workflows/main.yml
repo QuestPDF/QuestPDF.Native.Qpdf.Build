@@ -9,43 +9,8 @@ env:
   QPDF_BRANCH: "12.4.3-limit-exports-experiment"
 
 jobs:
-  versions:
-    # Looks up the latest releases once, so that every platform is built with the same versions.
-    # Windows: llvm-mingw (toolchain) and BinSkim; Windows and Linux: zlib.
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      llvm-mingw: ${{ steps.latest.outputs.llvm-mingw }}
-      zlib: ${{ steps.latest.outputs.zlib }}
-      binskim: ${{ steps.latest.outputs.binskim }}
-    steps:
-      - name: Find the latest versions
-        id: latest
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          # releases/latest redirects to releases/tag/<tag>; unlike the GitHub API, it needs no token
-          latest_release() {
-            curl -sSfL --retry 3 -o /dev/null -w '%{url_effective}' "https://github.com/$1/releases/latest" | sed 's|.*/releases/tag/||'
-          }
-
-          LLVM_MINGW=$(latest_release mstorsjo/llvm-mingw)
-          ZLIB=$(latest_release madler/zlib | sed 's/^v//')
-          # the last version without a pre-release suffix
-          BINSKIM=$(curl -sSfL --retry 3 https://api.nuget.org/v3-flatcontainer/microsoft.codeanalysis.binskim/index.json \
-            | jq -r '[.versions[] | select(contains("-") | not)] | last')
-
-          for version in "llvm-mingw=$LLVM_MINGW" "zlib=$ZLIB" "binskim=$BINSKIM"; do
-            [[ "$version" =~ ^[a-z-]+=[0-9]+(\.[0-9]+)*$ ]] || { echo "FAIL: unexpected version: $version"; exit 1; }
-            echo "$version" | tee -a "$GITHUB_OUTPUT"
-            echo "- $version" >> "$GITHUB_STEP_SUMMARY"
-          done
-
-
   main:
     name: ${{ matrix.runtime.name }}
-    needs: versions
     runs-on: ${{ matrix.runtime.runs-on }}
     container: ${{ matrix.runtime.container }}
     timeout-minutes: 30
@@ -54,11 +19,11 @@ jobs:
       fail-fast: false
       matrix:
         runtime:
-        # llvm-mingw: the toolchain package (C runtime and host). x86 keeps msvcrt.dll, as before.
+        # llvm-mingw: the winget package, named after its C runtime. x86 keeps msvcrt.dll, as before.
         # link-flags and check-flags: the per-architecture hardening flags and the matching checks.
         - name: win-x64
           runs-on: windows-latest
-          llvm-mingw: ucrt-x86_64
+          llvm-mingw: UCRT
           target: x86_64-w64-mingw32
           machine: x64
           allowed-imports: kernel32.dll,advapi32.dll,api-ms-win-crt-*-l1-1-0.dll
@@ -66,7 +31,7 @@ jobs:
           check-flags: --cetcompat
         - name: win-x86
           runs-on: windows-latest
-          llvm-mingw: msvcrt-x86_64
+          llvm-mingw: MSVCRT
           target: i686-w64-mingw32
           machine: x86
           allowed-imports: kernel32.dll,advapi32.dll,msvcrt.dll
@@ -74,7 +39,7 @@ jobs:
           check-flags: --safeseh
         - name: win-arm64
           runs-on: windows-11-arm
-          llvm-mingw: ucrt-aarch64
+          llvm-mingw: UCRT
           target: aarch64-w64-mingw32
           machine: arm64
           allowed-imports: kernel32.dll,advapi32.dll,api-ms-win-crt-*-l1-1-0.dll
@@ -95,9 +60,6 @@ jobs:
           runs-on: macos-latest
 
     env:
-      LLVM_MINGW_VERSION: ${{ needs.versions.outputs.llvm-mingw }}
-      ZLIB_VERSION: ${{ needs.versions.outputs.zlib }}
-      BINSKIM_VERSION: ${{ needs.versions.outputs.binskim }}
       MACOSX_DEPLOYMENT_TARGET: "12.0"
       QPDF_CXX_FLAGS: "-ffunction-sections -fdata-sections -fvisibility=hidden -fvisibility-inlines-hidden"
       QPDF_HARDENING_FLAGS: "-fstack-protector-strong -D_FORTIFY_SOURCE=2"
@@ -146,14 +108,15 @@ jobs:
           ROOT=$(cygpath -m "$PWD")
 
           # llvm-mingw: clang, lld, libc++ and the mingw-w64 runtime, built with Control Flow Guard
-          NAME="llvm-mingw-${LLVM_MINGW_VERSION}-${LLVM_MINGW}"
-          curl -sSfL -o llvm-mingw.zip "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_VERSION}/${NAME}.zip"
-          /c/Windows/System32/tar.exe -xf llvm-mingw.zip
-          export PATH="$PWD/$NAME/bin:$PATH"
+          winget install --id "MartinStorsjo.LLVM-MinGW.$LLVM_MINGW" --exact --source winget --location "$(cygpath -w "$PWD/llvm-mingw")" \
+            --accept-source-agreements --accept-package-agreements --disable-interactivity
+          # the package contains one directory, named after the version
+          mv llvm-mingw/llvm-mingw-*/ toolchain
+          export PATH="$PWD/toolchain/bin:$PATH"
           "$TARGET-clang" --version | head -1
 
-          curl -sSfL -o zlib.tar.gz "https://github.com/madler/zlib/releases/download/v${ZLIB_VERSION}/zlib-${ZLIB_VERSION}.tar.gz"
-          tar -xzf zlib.tar.gz
+          # the master branch of zlib is its latest release
+          git clone --depth 1 --branch master https://github.com/madler/zlib zlib
 
           # Control Flow Guard, stack protector, and debug information that goes to a separate PDB only.
           # BinSkim requires SHA-256 source file hashes in the PDB.
@@ -162,7 +125,7 @@ jobs:
 
           # zlib is built here with the same flags and linked statically.
           # pkg-config is disabled, so that qpdf cannot find another zlib on the runner.
-          cmake -G Ninja -S "zlib-$ZLIB_VERSION" -B zlib-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER="$TARGET-clang" \
+          cmake -G Ninja -S zlib -B zlib-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER="$TARGET-clang" \
             -DCMAKE_C_FLAGS="-ffunction-sections -fdata-sections $HARDENING_FLAGS" \
             -DZLIB_BUILD_SHARED=OFF -DZLIB_BUILD_TESTING=OFF -DZLIB_BUILD_MINIZIP=OFF -DCMAKE_INSTALL_PREFIX="$ROOT/zlib-install"
           cmake --build zlib-build --parallel
@@ -187,10 +150,10 @@ jobs:
           if [ -d /opt/rh ]; then source /opt/rh/gcc-toolset-*/enable; fi
           set -euo pipefail
 
-          curl -sSfL -o zlib.tar.gz "https://github.com/madler/zlib/releases/download/v${ZLIB_VERSION}/zlib-${ZLIB_VERSION}.tar.gz"
-          tar -xzf zlib.tar.gz
+          # the master branch of zlib is its latest release
+          git clone --depth 1 --branch master https://github.com/madler/zlib zlib
 
-          cmake -S "zlib-$ZLIB_VERSION" -B zlib-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+          cmake -S zlib -B zlib-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
             -DCMAKE_C_FLAGS="-ffunction-sections -fdata-sections -fvisibility=hidden $QPDF_HARDENING_FLAGS" \
             -DZLIB_BUILD_SHARED=OFF -DZLIB_BUILD_TESTING=OFF -DZLIB_BUILD_MINIZIP=OFF \
             -DCMAKE_INSTALL_PREFIX="$PWD/zlib-install" -DCMAKE_INSTALL_LIBDIR=lib
@@ -309,7 +272,7 @@ jobs:
           python .github/scripts/check-cfg-objects.py --require-all --list $SEH_CHECK \
             qpdf/build/libqpdf/CMakeFiles/libqpdf_object.dir/*.obj zlib-install/lib/libzs.a || RESULT=1
           if [ -n "$SEH_CHECK" ]; then
-            LIB="llvm-mingw-${LLVM_MINGW_VERSION}-${{ matrix.runtime.llvm-mingw }}/${{ matrix.runtime.target }}/lib"
+            LIB="toolchain/${{ matrix.runtime.target }}/lib"
             python .github/scripts/check-cfg-objects.py $SEH_CHECK $LIB/libc++.a $LIB/libunwind.a $LIB/libmingw32.a \
               $LIB/libmingwex.a $LIB/libmsvcrt.a $LIB/libssp.a $LIB/dllcrt2.o $LIB/crtbegin.o $LIB/crtend.o || RESULT=1
           fi
@@ -321,12 +284,11 @@ jobs:
         if: startsWith(matrix.runtime.name, 'win-')
         shell: bash
         run: |
-          curl -sSfL -o binskim.nupkg "https://api.nuget.org/v3-flatcontainer/microsoft.codeanalysis.binskim/${BINSKIM_VERSION}/microsoft.codeanalysis.binskim.${BINSKIM_VERSION}.nupkg"
-          mkdir binskim binskim-input
-          /c/Windows/System32/tar.exe -xf binskim.nupkg -C binskim
+          nuget install Microsoft.CodeAnalysis.BinSkim -Source https://api.nuget.org/v3/index.json -OutputDirectory packages -ExcludeVersion -NonInteractive
+          mkdir binskim-input
           cp output/runtimes/${{ matrix.runtime.name }}/native/questpdf_qpdf.dll symbols/questpdf_qpdf.pdb binskim-input/
 
-          binskim/tools/win-x64/BinSkim.exe analyze binskim-input/questpdf_qpdf.dll --output symbols/binskim.sarif \
+          packages/Microsoft.CodeAnalysis.BinSkim/tools/win-x64/BinSkim.exe analyze binskim-input/questpdf_qpdf.dll --output symbols/binskim.sarif \
             --sympath "$(cygpath -w "$PWD/binskim-input")" --level Error Warning --kind Fail Pass > binskim.log 2>&1 || true
           tail -3 binskim.log
 
