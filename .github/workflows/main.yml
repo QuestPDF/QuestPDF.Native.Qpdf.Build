@@ -194,6 +194,14 @@ jobs:
           path: testOutput
 
 
+      - name: Check hardening
+        shell: bash
+        run: |
+          # llvm-readobj, used on Windows, comes with llvm-mingw
+          export PATH="$(echo "$PWD"/llvm-mingw-*/bin):$PATH"
+          bash .github/check-hardening.sh ${{ matrix.runtime.name }} output/runtimes/${{ matrix.runtime.name }}/native/*questpdf_qpdf.*
+
+
   merge:
     runs-on: ubuntu-latest
     needs: main
