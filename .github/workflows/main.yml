@@ -129,6 +129,7 @@ jobs:
 
 
       - name: Copy build artifact
+        id: copy
         shell: bash
         run: |
           OUTPUT=output/runtimes/${{ matrix.runtime.name }}/native
@@ -195,6 +196,7 @@ jobs:
 
 
       - name: Check hardening
+        if: ${{ !cancelled() && steps.copy.outcome == 'success' }} # also when the tests fail
         shell: bash
         run: |
           # llvm-readobj, used on Windows, comes with llvm-mingw
