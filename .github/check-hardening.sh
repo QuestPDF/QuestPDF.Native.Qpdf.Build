@@ -7,7 +7,7 @@ has() { grep -rqa "$1" "${2:-info.txt}" || { echo "MISSING: $1 in ${2:-$library}
 library=$2
 case "$1" in
   linux-*) readelf -W --dynamic --program-headers --dyn-syms "$2" > info.txt
-           has GNU_RELRO; has BIND_NOW; has __stack_chk_fail ;;
+           has GNU_RELRO; has BIND_NOW; has __stack_chk_fail; has 'GNU_STACK.* RW ' ;;
   win-x64|win-x86|win-arm64)
            llvm-readobj --file-headers --coff-load-config --coff-debug-directory "$2" > info.txt
            has NX_COMPAT; has DYNAMIC_BASE
