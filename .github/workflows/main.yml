@@ -49,7 +49,9 @@ jobs:
 
     env:
       MACOSX_DEPLOYMENT_TARGET: "12.0"
-      QPDF_CMAKE_FLAGS: "-DCMAKE_BUILD_TYPE=Release -DBUILD_STATIC_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DUSE_IMPLICIT_CRYPTO=OFF -DREQUIRE_CRYPTO_NATIVE=ON -DQUESTPDF_LIMIT_EXPORTS=ON"
+      # MinSizeRel compiles with -Os. With Release, an -Os in the flags below has no effect,
+      # because CMake puts the -O3 of Release after it.
+      QPDF_CMAKE_FLAGS: "-DCMAKE_BUILD_TYPE=MinSizeRel -DBUILD_STATIC_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DUSE_IMPLICIT_CRYPTO=OFF -DREQUIRE_CRYPTO_NATIVE=ON -DQUESTPDF_LIMIT_EXPORTS=ON"
       QPDF_CXX_FLAGS: "-ffunction-sections -fdata-sections -fvisibility=hidden -fvisibility-inlines-hidden"
       QPDF_HARDENING_FLAGS: "-fstack-protector-strong -D_FORTIFY_SOURCE=2"
 
@@ -96,7 +98,7 @@ jobs:
           ZLIB="$(cygpath -m "$PWD")/zlib-install"
           FLAGS="-ffunction-sections -fdata-sections -mguard=cf -fstack-protector-strong"
 
-          cmake -G Ninja -S zlib -B zlib-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER="$TARGET-clang" -DCMAKE_C_FLAGS="$FLAGS" -DZLIB_BUILD_SHARED=OFF -DZLIB_BUILD_TESTING=OFF -DCMAKE_INSTALL_PREFIX="$ZLIB"
+          cmake -G Ninja -S zlib -B zlib-build -DCMAKE_BUILD_TYPE=MinSizeRel -DCMAKE_C_COMPILER="$TARGET-clang" -DCMAKE_C_FLAGS="$FLAGS" -DZLIB_BUILD_SHARED=OFF -DZLIB_BUILD_TESTING=OFF -DCMAKE_INSTALL_PREFIX="$ZLIB"
           cmake --build zlib-build --target install
 
           cmake -G Ninja -S qpdf -B qpdf/build $QPDF_CMAKE_FLAGS -DCMAKE_C_COMPILER="$TARGET-clang" -DCMAKE_CXX_COMPILER="$TARGET-clang++" -DPKG_CONFIG_EXECUTABLE=OFF -DZLIB_H_PATH="$ZLIB/include" -DZLIB_LIB_PATH="$ZLIB/lib/libzs.a" -DCMAKE_CXX_FLAGS="$QPDF_CXX_FLAGS $FLAGS" -DCMAKE_C_FLAGS="$FLAGS" -DCMAKE_SHARED_LINKER_FLAGS="-static -mguard=cf -Wl,--gc-sections -s ${{ matrix.runtime.link-flags }}"
@@ -113,7 +115,7 @@ jobs:
 
           ZLIB="$PWD/zlib-install"
 
-          cmake -S zlib -B zlib-build -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_C_FLAGS="-ffunction-sections -fdata-sections -fvisibility=hidden $QPDF_HARDENING_FLAGS" -DZLIB_BUILD_SHARED=OFF -DZLIB_BUILD_TESTING=OFF -DCMAKE_INSTALL_PREFIX="$ZLIB" -DCMAKE_INSTALL_LIBDIR=lib
+          cmake -S zlib -B zlib-build -DCMAKE_BUILD_TYPE=MinSizeRel -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_C_FLAGS="-ffunction-sections -fdata-sections -fvisibility=hidden $QPDF_HARDENING_FLAGS" -DZLIB_BUILD_SHARED=OFF -DZLIB_BUILD_TESTING=OFF -DCMAKE_INSTALL_PREFIX="$ZLIB" -DCMAKE_INSTALL_LIBDIR=lib
           cmake --build zlib-build --target install
 
           cmake -S qpdf -B qpdf/build $QPDF_CMAKE_FLAGS -DPKG_CONFIG_EXECUTABLE=OFF -DZLIB_H_PATH="$ZLIB/include" -DZLIB_LIB_PATH="$ZLIB/lib/libz.a" -DCMAKE_CXX_FLAGS="$QPDF_CXX_FLAGS $QPDF_HARDENING_FLAGS" -DCMAKE_C_FLAGS="$QPDF_HARDENING_FLAGS" -DCMAKE_SHARED_LINKER_FLAGS="-Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,-z,relro,-z,now -s"
